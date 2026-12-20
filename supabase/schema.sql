@@ -24,6 +24,11 @@ CREATE TABLE IF NOT EXISTS vehicle_current_state (
   tank_liters INTEGER NOT NULL DEFAULT 0 CHECK (tank_liters >= 0),
   gps_lat NUMERIC(10, 7),
   gps_lng NUMERIC(10, 7),
+  source_type TEXT NOT NULL DEFAULT 'none',       -- none | hydrant | vehicle
+  source_id TEXT,                                 -- 消防栓 ID 或 友車 ID
+  source_label TEXT,                              -- 顯示名稱（如 消防栓 #12 或 B-02）
+  target_type TEXT NOT NULL DEFAULT 'fire',       -- fire | vehicle
+  target_id TEXT,                                 -- '火點' 或 友車 ID
   network_mode TEXT NOT NULL DEFAULT 'online',     -- online | relay | offline
   last_event_id TEXT,
   last_boot_session_id TEXT,
@@ -91,6 +96,26 @@ CREATE TABLE IF NOT EXISTS sync_logs (
   received_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
+-- 7. 消防栓圖資 (新北市土城、樹林、三峽、鶯歌等地區真實點位 / 官方匯入)
+CREATE TABLE IF NOT EXISTS hydrants (
+  id TEXT PRIMARY KEY,
+  district TEXT NOT NULL DEFAULT '土城區',
+  hydrant_type TEXT DEFAULT '地上式',             -- 地上式 | 地下式
+  diameter_mm INTEGER,
+  lat NUMERIC(10, 7) NOT NULL,
+  lng NUMERIC(10, 7) NOT NULL,
+  address_note TEXT,
+  source TEXT NOT NULL DEFAULT 'osm',             -- osm | official | manual
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+-- 若既有資料表已存在，補齊新欄位（可重複執行不報錯）
+ALTER TABLE vehicle_current_state ADD COLUMN IF NOT EXISTS source_type TEXT NOT NULL DEFAULT 'none';
+ALTER TABLE vehicle_current_state ADD COLUMN IF NOT EXISTS source_id TEXT;
+ALTER TABLE vehicle_current_state ADD COLUMN IF NOT EXISTS source_label TEXT;
+ALTER TABLE vehicle_current_state ADD COLUMN IF NOT EXISTS target_type TEXT NOT NULL DEFAULT 'fire';
+ALTER TABLE vehicle_current_state ADD COLUMN IF NOT EXISTS target_id TEXT;
+
 -- ============================================================================
 -- RPC 函式：安全發布新命令（自動將舊有效命令標記為 superseded 並遞增 version）
 -- ============================================================================
@@ -127,11 +152,21 @@ END;
 $$;
 
 -- ============================================================================
--- 啟用 Supabase Realtime 即時訂閱
+-- 啟用 Supabase Realtime 即時訂閱（若已加入則略過）
 -- ============================================================================
-ALTER PUBLICATION supabase_realtime ADD TABLE vehicle_current_state;
-ALTER PUBLICATION supabase_realtime ADD TABLE commands;
-ALTER PUBLICATION supabase_realtime ADD TABLE command_logs;
+DO $$
+DECLARE
+  t TEXT;
+BEGIN
+  FOREACH t IN ARRAY ARRAY['vehicle_current_state', 'commands', 'command_logs'] LOOP
+    IF NOT EXISTS (
+      SELECT 1 FROM pg_publication_tables
+      WHERE pubname = 'supabase_realtime' AND schemaname = 'public' AND tablename = t
+    ) THEN
+      EXECUTE format('ALTER PUBLICATION supabase_realtime ADD TABLE %I', t);
+    END IF;
+  END LOOP;
+END $$;
 
 -- ============================================================================
 -- MVP 測試階段權限設定 (RLS)
@@ -143,6 +178,15 @@ ALTER TABLE commands ENABLE ROW LEVEL SECURITY;
 ALTER TABLE event_logs ENABLE ROW LEVEL SECURITY;
 ALTER TABLE command_logs ENABLE ROW LEVEL SECURITY;
 ALTER TABLE sync_logs ENABLE ROW LEVEL SECURITY;
+ALTER TABLE hydrants ENABLE ROW LEVEL SECURITY;
+
+DROP POLICY IF EXISTS "mvp_all_vehicles" ON vehicles;
+DROP POLICY IF EXISTS "mvp_all_vehicle_state" ON vehicle_current_state;
+DROP POLICY IF EXISTS "mvp_all_commands" ON commands;
+DROP POLICY IF EXISTS "mvp_all_event_logs" ON event_logs;
+DROP POLICY IF EXISTS "mvp_all_command_logs" ON command_logs;
+DROP POLICY IF EXISTS "mvp_all_sync_logs" ON sync_logs;
+DROP POLICY IF EXISTS "mvp_all_hydrants" ON hydrants;
 
 CREATE POLICY "mvp_all_vehicles" ON vehicles FOR ALL USING (true) WITH CHECK (true);
 CREATE POLICY "mvp_all_vehicle_state" ON vehicle_current_state FOR ALL USING (true) WITH CHECK (true);
@@ -150,6 +194,7 @@ CREATE POLICY "mvp_all_commands" ON commands FOR ALL USING (true) WITH CHECK (tr
 CREATE POLICY "mvp_all_event_logs" ON event_logs FOR ALL USING (true) WITH CHECK (true);
 CREATE POLICY "mvp_all_command_logs" ON command_logs FOR ALL USING (true) WITH CHECK (true);
 CREATE POLICY "mvp_all_sync_logs" ON sync_logs FOR ALL USING (true) WITH CHECK (true);
+CREATE POLICY "mvp_all_hydrants" ON hydrants FOR ALL USING (true) WITH CHECK (true);
 
 -- ============================================================================
 -- 初始示範資料 (對應目前原型 3 輛測試車)
@@ -160,8 +205,8 @@ INSERT INTO vehicles (id, name, tank_capacity, map_x, map_y) VALUES
   ('C-03', 'C-03 支援車', 2500, 70.0, 74.0)
 ON CONFLICT (id) DO NOTHING;
 
-INSERT INTO vehicle_current_state (vehicle_id, duty_state, supply_state, refill_state, hose_count, tank_liters) VALUES
-  ('A-01', '現場作業中', '供水中', '未補水', 2, 900),
-  ('B-02', '已到場', '未供水', '未補水', 0, 3500),
-  ('C-03', '現場作業中', '已停止供水', '未補水', 1, 1200)
+INSERT INTO vehicle_current_state (vehicle_id, duty_state, supply_state, refill_state, hose_count, tank_liters, gps_lat, gps_lng, source_type, source_id, source_label, target_type, target_id) VALUES
+  ('A-01', '現場作業中', '供水中', '未補水', 2, 900, 24.9721000, 121.4428000, 'vehicle', 'B-02', 'B-02', 'fire', '火點'),
+  ('B-02', '已到場', '供水中', '未補水', 1, 3500, 24.9736000, 121.4446000, 'hydrant', 'OSM-SAMPLE-1', '土城消防栓', 'vehicle', 'A-01'),
+  ('C-03', '現場作業中', '已停止供水', '未補水', 1, 1200, 24.9712000, 121.4449000, 'none', NULL, NULL, 'fire', '火點')
 ON CONFLICT (vehicle_id) DO NOTHING;

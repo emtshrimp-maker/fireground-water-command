@@ -4,20 +4,25 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>消防火場水源與車組協同指揮系統 — MVP 原型</title>
+  <link
+    rel="stylesheet"
+    href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css"
+    crossorigin=""
+  />
   <link rel="stylesheet" href="styles.css" />
 </head>
 <body>
   <header class="topbar">
     <div class="topbar-title">
       <h1>消防火場水源與車組協同指揮系統</h1>
-      <span class="badge-mvp">MVP 互動原型</span>
+      <span class="badge-mvp">新北土樹三鶯原型</span>
     </div>
 
     <div class="topbar-controls">
       <div class="view-tabs" role="tablist">
         <button class="view-tab active" data-mode="both">雙畫面同步</button>
         <button class="view-tab" data-mode="commander">指揮官介面</button>
-        <button class="view-tab" data-mode="truck">消防車介面</button>
+        <button class="view-tab" data-mode="truck">司機極簡介面</button>
       </div>
       <button class="btn-small" id="btnToggleThreshold" title="切換命令等待警示門檻，方便測試閃爍與無線電提示">
         警示門檻：Demo 快速 (10s / 20s)
@@ -35,41 +40,63 @@
       </div>
 
       <div class="panel-body">
-        <!-- 火場地圖 + 車輛總覽 -->
-        <div class="commander-top-grid">
-          <div class="card">
-            <div class="card-title">
-              <span>火場地圖（示意）</span>
-              <span class="muted">點選車輛選取</span>
-            </div>
-            <div class="tactical-map" id="tacticalMap">
-              <div class="map-grid-lines"></div>
-              <div class="fire-zone">火點區域</div>
-              <!-- 車輛圖釘由 JS 渲染 -->
+        <!-- 真實地圖（新北市土城、樹林、三峽、鶯歌） -->
+        <div class="card">
+          <div class="card-title map-toolbar">
+            <span>🗺️ 火場水源與車輛分布圖（新北市土樹三鶯）</span>
+            <div class="district-bar" id="districtBar">
+              <button class="btn-mini active" data-district="tucheng">土城</button>
+              <button class="btn-mini" data-district="shulin">樹林</button>
+              <button class="btn-mini" data-district="sanxia">三峽</button>
+              <button class="btn-mini" data-district="yingge">鶯歌</button>
+              <button class="btn-mini" data-district="all">四區全覽</button>
+              <button class="btn-mini" id="btnReloadHydrants" title="從 OpenStreetMap 重新抓取目前範圍消防栓">🔄 載入消防栓</button>
+              <button class="btn-mini" id="btnSetFireMode" title="點擊後再點地圖可移動火點位置">🔥 移動火點</button>
             </div>
           </div>
 
-          <div class="card">
-            <div class="card-title">
-              <span>消防車狀態總覽</span>
-              <span class="muted">水量／水線為人工回報估計值</span>
-            </div>
-            <div class="table-wrap">
-              <table>
-                <thead>
-                  <tr>
-                    <th>車輛</th>
-                    <th>勤務狀態</th>
-                    <th>供水／補水</th>
-                    <th>水線</th>
-                    <th>水量 (人工)</th>
-                    <th>通訊</th>
-                    <th>更新</th>
-                  </tr>
-                </thead>
-                <tbody id="vehicleTableBody"></tbody>
-              </table>
-            </div>
+          <div class="map-meta-bar">
+            <span id="hydrantCountBadge" class="pill pill-blue">消防栓載入中...</span>
+            <span class="map-legend">
+              <span><i class="dot dot-hydrant"></i>真實消防栓</span>
+              <span><i class="dot dot-relay"></i>中繼／補水線</span>
+              <span><i class="dot dot-attack"></i>火場攻擊水線</span>
+            </span>
+          </div>
+
+          <div class="tactical-map" id="tacticalMap"></div>
+        </div>
+
+        <!-- 水線串接拓撲總覽 -->
+        <div class="card">
+          <div class="card-title">
+            <span>🔗 水源與水線串接鏈（即時拓撲）</span>
+            <span class="muted">自動偵測上游停水／低水量風險</span>
+          </div>
+          <div class="relay-chain-list" id="relayChainList"></div>
+        </div>
+
+        <!-- 消防車狀態總覽 -->
+        <div class="card">
+          <div class="card-title">
+            <span>🚒 消防車狀態與水量總覽</span>
+            <span class="muted">點選列可選取目標車輛</span>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>車輛</th>
+                  <th>勤務</th>
+                  <th>供水／補水</th>
+                  <th>水線</th>
+                  <th>水量（人工）</th>
+                  <th>水源串接</th>
+                  <th>通訊／定位</th>
+                </tr>
+              </thead>
+              <tbody id="vehicleTableBody"></tbody>
+            </table>
           </div>
         </div>
 
@@ -86,8 +113,8 @@
                   <th>車輛</th>
                   <th>最新指揮要求</th>
                   <th>系統狀態</th>
-                  <th>未接收時間</th>
-                  <th>未處理時間</th>
+                  <th>未接收</th>
+                  <th>未處理</th>
                   <th>提示與處置</th>
                 </tr>
               </thead>
@@ -102,9 +129,6 @@
             <span>📡 發布標準化指揮要求</span>
             <span id="selectedVehicleLabel" class="pill pill-blue">目標：A-01</span>
           </div>
-          <p class="muted" style="margin-bottom: 10px;">
-            指揮官發布的是「要求」，不會直接修改車輛目前狀態；新指令會直接取代舊指令。
-          </p>
           <div class="cmd-issue-grid">
             <button class="btn-cmd" data-cmd="開始供水">開始供水</button>
             <button class="btn-cmd" data-cmd="停止供水">停止供水</button>
@@ -118,7 +142,7 @@
         <div class="card">
           <div class="card-title">
             <span>📝 指揮紀錄（例外狀況）</span>
-            <span class="muted">無線電回報後由指揮端記錄，與車輛目前狀態分離</span>
+            <span class="muted">無線電確認後記錄</span>
           </div>
           <div class="log-form">
             <select id="logCategory">
@@ -143,128 +167,168 @@
       </div>
     </section>
 
-    <!-- ==================== 消防車介面 ==================== -->
+    <!-- ==================== 消防車（司機極簡）介面 ==================== -->
     <section class="panel-shell" id="truckPanel">
-      <div class="panel-header">
-        <h2>🚒 消防車介面（Fire Truck）</h2>
-        <span id="truckHeaderBadge" class="pill pill-green">A-01 已連線</span>
+      <!-- 頂部極簡狀態列：車號 + 勤務階段 + 定位 + 連線 -->
+      <div class="truck-topbar">
+        <div class="truck-id-group">
+          <span class="truck-id-badge" id="truckIdTitle">A-01</span>
+          <button class="btn-duty-cycle" id="btnDutyNext" title="點擊推進下一勤務階段；右側可展開重選">
+            <span id="truckDutyLabel">現場作業中</span>
+            <span class="duty-arrow">▸ 下一步</span>
+          </button>
+          <button class="btn-duty-more" id="btnToggleDutyMenu" title="手動選擇所有勤務狀態">▾</button>
+        </div>
+
+        <div class="truck-status-right">
+          <button class="btn-gps" id="btnUpdateGps" title="使用 GPS 定位回報目前車輛位置">
+            📍 定位車位
+          </button>
+          <span id="truckHeaderBadge" class="pill pill-green">● 已連線</span>
+        </div>
       </div>
 
-      <div class="panel-body">
-        <!-- 車輛切換與網路模擬 -->
-        <div class="truck-toolbar">
-          <div class="truck-selector" id="truckSelector">
-            <button class="truck-btn active" data-vid="A-01">A-01</button>
-            <button class="truck-btn" data-vid="B-02">B-02</button>
-            <button class="truck-btn" data-vid="C-03">C-03</button>
-          </div>
-          <div class="net-sim" title="模擬車輛網路狀態（測試離線暫存與未接收／回報待同步）">
-            <button class="net-btn active-online" data-net="online">在線</button>
-            <button class="net-btn" data-net="relay">經 B-02 中繼</button>
-            <button class="net-btn" data-net="offline">離線</button>
-          </div>
-        </div>
+      <!-- 收合式勤務手動選單（平時隱藏） -->
+      <div class="duty-popover hidden" id="dutyPopover">
+        <button class="btn-state-mini" data-duty="待命">待命</button>
+        <button class="btn-state-mini" data-duty="出勤中">出勤中</button>
+        <button class="btn-state-mini" data-duty="已到場">已到場</button>
+        <button class="btn-state-mini" data-duty="現場作業中">現場作業中</button>
+        <button class="btn-state-mini" data-duty="勤務結束">勤務結束</button>
+      </div>
 
-        <!-- 車輛目前狀態摘要 -->
-        <div class="truck-summary-grid">
-          <div class="stat-box">
-            <div class="stat-label">目前勤務狀態</div>
-            <div class="stat-value" id="truckDutyVal">現場作業中</div>
-          </div>
-          <div class="stat-box">
-            <div class="stat-label">供水 ／ 補水狀態</div>
-            <div class="stat-value" id="truckWaterStateVal">供水中 ／ 未補水</div>
-          </div>
-          <div class="stat-box">
-            <div class="stat-label">水線數量（人工回報）</div>
-            <div class="stat-value" id="truckHoseVal">2 條</div>
-          </div>
-          <div class="stat-box">
-            <div class="stat-label">水箱水量（人工估計）</div>
-            <div class="stat-value" id="truckTankVal">900 L</div>
-            <div class="stat-note" id="truckTankTime">最後回報：--</div>
-          </div>
-        </div>
-
-        <!-- 指揮要求接收區（不需額外按下收到，自動比對） -->
-        <div class="command-banner" id="truckCommandBanner">
+      <div class="panel-body truck-body-simple">
+        <!-- 1. 指揮要求橫幅（內建一鍵回報按鈕；無指令時自動縮成細條） -->
+        <div class="command-banner compact" id="truckCommandBanner">
           <div class="command-banner-title">
             <span id="truckCmdBadge">目前無待執行指令</span>
             <span id="truckCmdVersion" class="muted"></span>
           </div>
-          <div class="command-banner-main" id="truckCmdMain">—</div>
-          <div class="command-banner-sub" id="truckCmdSub">
-            收到指揮官要求後會持續閃爍，實際操作並更新下方車輛狀態即自動回報。
+          <div class="command-banner-main" id="truckCmdMain"></div>
+          <button class="btn-cmd-execute hidden" id="btnCmdQuickExecute"></button>
+        </div>
+
+        <!-- 2. 供水 & 補水：2 態大開關 -->
+        <div class="simple-block">
+          <div class="simple-row-2col">
+            <div class="toggle-group">
+              <div class="simple-label">供水狀態</div>
+              <div class="big-toggle" id="supplyBtnGroup">
+                <button class="btn-big-state" data-supply="供水中">💧 供水中</button>
+                <button class="btn-big-state" data-supply="已停止供水">⏹ 停止供水</button>
+              </div>
+            </div>
+
+            <div class="toggle-group">
+              <div class="simple-label">補水狀態</div>
+              <div class="big-toggle" id="refillBtnGroup">
+                <button class="btn-big-state" data-refill="補水中">🔄 補水中</button>
+                <button class="btn-big-state" data-refill="已結束補水">⏹ 結束補水</button>
+              </div>
+            </div>
           </div>
         </div>
 
-        <!-- 快速操作區 -->
-        <div class="card">
-          <div class="card-title">
-            <span>快速狀態操作（固定按鈕，免打字）</span>
-          </div>
-
-          <div class="control-group">
-            <div class="control-label"><span>車輛勤務狀態</span></div>
-            <div class="btn-group" id="dutyBtnGroup">
-              <button class="btn-state" data-duty="待命">待命</button>
-              <button class="btn-state" data-duty="出勤中">出勤中</button>
-              <button class="btn-state" data-duty="已到場">已到場</button>
-              <button class="btn-state" data-duty="現場作業中">現場作業中</button>
-              <button class="btn-state" data-duty="勤務結束">勤務結束</button>
-            </div>
-          </div>
-
-          <div class="control-group">
-            <div class="control-label"><span>供水狀態</span></div>
-            <div class="btn-group" id="supplyBtnGroup">
-              <button class="btn-state" data-supply="未供水">未供水</button>
-              <button class="btn-state" data-supply="供水中">供水中</button>
-              <button class="btn-state" data-supply="已停止供水">已停止供水</button>
-            </div>
-          </div>
-
-          <div class="control-group">
-            <div class="control-label"><span>補水狀態</span></div>
-            <div class="btn-group" id="refillBtnGroup">
-              <button class="btn-state" data-refill="未補水">未補水</button>
-              <button class="btn-state" data-refill="補水中">補水中</button>
-              <button class="btn-state" data-refill="已結束補水">已結束補水</button>
-            </div>
-          </div>
-
-          <div class="stepper-row">
-            <div class="stepper-card">
-              <div class="control-label"><span>水線數量</span><span class="muted">10 秒合併</span></div>
-              <div class="stepper-controls">
-                <button class="btn-step" id="btnHoseMinus">-1</button>
-                <span class="stepper-val" id="stepHoseVal">2 條</span>
-                <button class="btn-step" id="btnHosePlus">+1</button>
+        <!-- 3. 水箱水量（視覺水位條 + 大按鈕） & 水線數量 -->
+        <div class="simple-block">
+          <div class="simple-row-2col">
+            <div class="tank-card">
+              <div class="simple-label">
+                <span>水箱水量（人工估計）</span>
+                <span id="truckTankPct" class="tank-pct">30%</span>
               </div>
-              <div class="debounce-hint" id="hoseDebounceHint"></div>
-            </div>
-
-            <div class="stepper-card">
-              <div class="control-label"><span>水箱水量</span><span class="muted">10 秒合併</span></div>
-              <div class="stepper-controls">
-                <button class="btn-step" id="btnTankMinus">-50</button>
-                <span class="stepper-val" id="stepTankVal">900 L</span>
-                <button class="btn-step" id="btnTankPlus">+50</button>
+              <div class="tank-bar-bg">
+                <div class="tank-bar-fill" id="truckTankBar" style="width: 30%;"></div>
+              </div>
+              <div class="big-stepper">
+                <button class="btn-big-step" id="btnTankMinus">-50</button>
+                <div class="big-step-val">
+                  <strong id="stepTankVal">900 L</strong>
+                  <span class="muted" id="tankCapText">/ 3000 L</span>
+                </div>
+                <button class="btn-big-step" id="btnTankPlus">+50</button>
               </div>
               <div class="debounce-hint" id="tankDebounceHint"></div>
             </div>
+
+            <div class="tank-card">
+              <div class="simple-label">
+                <span>出水線數量</span>
+                <span class="muted" id="truckGpsTime">尚未定位</span>
+              </div>
+              <div class="big-stepper" style="margin-top: 18px;">
+                <button class="btn-big-step" id="btnHoseMinus">-1</button>
+                <div class="big-step-val">
+                  <strong id="stepHoseVal">2 條</strong>
+                </div>
+                <button class="btn-big-step" id="btnHosePlus">+1</button>
+              </div>
+              <div class="debounce-hint" id="hoseDebounceHint"></div>
+            </div>
           </div>
         </div>
 
-        <!-- 離線待傳佇列狀態 -->
-        <div class="queue-box" id="truckQueueBox">
-          <span>本機待傳佇列：0 筆</span>
-          <span class="muted">已與中央同步</span>
+        <!-- 4. 水線串接設定（2 組簡單點選） -->
+        <div class="simple-block">
+          <div class="relay-picker-group">
+            <div class="simple-label">
+              <span>進水來源（我的水從哪來）</span>
+              <span class="muted" id="currentSourceLabel">無／自車水箱</span>
+            </div>
+            <div class="chip-row" id="sourceTypeRow">
+              <button class="btn-chip active" data-src-type="none">自車水箱</button>
+              <button class="btn-chip" data-src-type="hydrant">附近消防栓</button>
+              <button class="btn-chip" data-src-type="vehicle">友車中繼</button>
+            </div>
+            <div class="sub-chip-row hidden" id="sourceDetailRow"></div>
+          </div>
+
+          <div class="relay-picker-group" style="margin-top: 10px;">
+            <div class="simple-label">
+              <span>出水去向（我的水給誰）</span>
+              <span class="muted" id="currentTargetLabel">火場攻擊</span>
+            </div>
+            <div class="chip-row" id="targetRow">
+              <button class="btn-chip active" data-tgt-type="fire" data-tgt-id="火點">🔥 火場攻擊</button>
+              <button class="btn-chip" data-tgt-type="vehicle" data-tgt-id="A-01">中繼給 A-01</button>
+              <button class="btn-chip" data-tgt-type="vehicle" data-tgt-id="B-02">中繼給 B-02</button>
+              <button class="btn-chip" data-tgt-type="vehicle" data-tgt-id="C-03">中繼給 C-03</button>
+            </div>
+          </div>
         </div>
+
+        <!-- 離線待傳警示（僅離線或有待傳筆數時顯示） -->
+        <div class="queue-box hidden" id="truckQueueBox"></div>
+
+        <!-- Demo 測試工具列（收合，不干擾司機正式畫面） -->
+        <details class="demo-drawer">
+          <summary>⚙️ Demo 模擬設定（切換車輛／模擬斷網／地圖點選定位）</summary>
+          <div class="demo-drawer-body">
+            <div class="truck-toolbar">
+              <div class="truck-selector" id="truckSelector">
+                <button class="truck-btn active" data-vid="A-01">A-01</button>
+                <button class="truck-btn" data-vid="B-02">B-02</button>
+                <button class="truck-btn" data-vid="C-03">C-03</button>
+              </div>
+              <div class="net-sim">
+                <button class="net-btn active-online" data-net="online">在線</button>
+                <button class="net-btn" data-net="relay">經 B-02 中繼</button>
+                <button class="net-btn" data-net="offline">離線</button>
+              </div>
+            </div>
+            <div class="demo-gps-row">
+              <button class="btn-small" id="btnPickMapPos">🗺️ 在指揮官地圖點選此車位置（無 GPS 測試用）</button>
+            </div>
+          </div>
+        </details>
       </div>
     </section>
   </main>
 
+  <script
+    src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"
+    crossorigin=""
+  ></script>
   <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
   <script src="config.js"></script>
   <script src="app.js"></script>
