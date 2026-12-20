@@ -1,6 +1,7 @@
 (() => {
   const OUTBOX_STORAGE_KEY = "fireground_mvp_outbox_v2";
-  const HYDRANT_CACHE_KEY = "fireground_hydrants_cache_v1";
+  const HYDRANT_CACHE_KEY = "fireground_hydrants_cache_v2";
+  const FIRE_ZONE_KEY = "fireground_fire_zone_v1";
   const BOOT_SESSION_ID = `boot-${Math.random().toString(36).slice(2, 10)}`;
 
   const cfg = window.APP_CONFIG || {};
@@ -14,26 +15,41 @@
     shulin: { name: "樹林區", center: [24.9912, 121.4205], zoom: 15, bbox: [24.955, 121.385, 25.02, 121.445] },
     sanxia: { name: "三峽區", center: [24.9344, 121.369], zoom: 15, bbox: [24.9, 121.34, 24.965, 121.41] },
     yingge: { name: "鶯歌區", center: [24.9556, 121.3544], zoom: 15, bbox: [24.935, 121.325, 24.98, 121.375] },
-    all: { name: "土樹三鶯四區", center: [24.965, 121.402], zoom: 13, bbox: [24.905, 121.325, 25.015, 121.475] }
+    all: { name: "土樹三鶯四區", center: [24.965, 121.402], zoom: 13, bbox: [24.9, 121.32, 25.02, 121.48] }
   };
 
   const DUTY_ORDER = ["待命", "出勤中", "已到場", "現場作業中", "勤務結束"];
-
-  let fastDemoThresholds = true;
-  const getThresholds = () => (fastDemoThresholds ? { warn: 10, critical: 20 } : { warn: 60, critical: 120 });
   const now = () => Date.now();
   const isoNow = () => new Date().toISOString();
+
+  function loadSavedFireZone() {
+    try {
+      const raw = localStorage.getItem(FIRE_ZONE_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (typeof parsed.lat === "number" && typeof parsed.lng === "number") return parsed;
+      }
+    } catch (_) {}
+    return { lat: 24.9725, lng: 121.4435 };
+  }
+
+  function saveFireZone(pos) {
+    try {
+      localStorage.setItem(FIRE_ZONE_KEY, JSON.stringify(pos));
+    } catch (_) {}
+  }
 
   const state = {
     selectedCommanderVehicle: "A-01",
     activeTruckVehicle: "A-01",
     realtimeConnected: false,
     activeDistrict: "tucheng",
-    fireZone: { lat: 24.9725, lng: 121.4435 },
+    fireZone: loadSavedFireZone(),
     mapMode: "normal", // 'normal' | 'set_fire' | 'pick_truck_pos'
     vehicles: {},
+    allHydrants: Array.isArray(window.NTPC_HYDRANTS) ? window.NTPC_HYDRANTS : [],
     hydrants: [],
-    hydrantSourceNote: "尚未載入",
+    hydrantSourceNote: "準備中...",
     logs: []
   };
 
@@ -67,14 +83,6 @@
     return Number.isNaN(d.getTime()) ? "--" : d.toTimeString().slice(0, 8);
   }
 
-  function formatDuration(ms) {
-    if (ms == null || ms < 0) return "—";
-    const totalSec = Math.floor(ms / 1000);
-    const m = String(Math.floor(totalSec / 60)).padStart(2, "0");
-    const s = String(totalSec % 60).padStart(2, "0");
-    return `${m}:${s}`;
-  }
-
   function haversineMeters(lat1, lng1, lat2, lng2) {
     if (lat1 == null || lng1 == null || lat2 == null || lng2 == null) return Infinity;
     const R = 6371000;
@@ -87,47 +95,43 @@
     return Math.round(R * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a)));
   }
 
-  function isStateSatisfied(v, cmdText) {
-    switch (cmdText) {
-      case "開始供水":
-        return v.supplyState === "供水中";
-      case "停止供水":
-        return v.supplyState === "已停止供水" || v.supplyState === "未供水";
-      case "開始補水":
-        return v.refillState === "補水中";
-      case "結束補水":
-        return v.refillState === "已結束補水" || v.refillState === "未補水";
-      default:
-        return false;
-    }
-  }
-
-  function mapDbCommand(row) {
-    if (!row) return null;
-    return {
-      id: row.id,
-      version: row.version,
-      text: row.command_state,
-      status: row.command_status,
-      satisfiedOnArrival: row.satisfied_on_arrival,
-      issuedAt: row.issued_at ? new Date(row.issued_at).getTime() : null,
-      deliveredAt: row.delivered_at ? new Date(row.delivered_at).getTime() : null,
-      satisfiedAt: row.satisfied_at ? new Date(row.satisfied_at).getTime() : null,
-      centralConfirmedAt: row.central_confirmed_at ? new Date(row.central_confirmed_at).getTime() : null
-    };
+  function inBbox(lat, lng, bbox) {
+    const [south, west, north, east] = bbox;
+    return lat >= south && lat <= north && lng >= west && lng <= east;
   }
 
   // ==================== Leaflet Map ====================
   let map = null;
+  let canvasRenderer = null;
   let hydrantLayer = null;
   let linkLayer = null;
   let truckLayer = null;
   let fireMarker = null;
 
+  function setMapMode(mode) {
+    state.mapMode = mode;
+    const mapEl = document.getElementById("tacticalMap");
+    const fireBtn = document.getElementById("btnSetFireMode");
+    const pickBtn = document.getElementById("btnPickMapPos");
+
+    if (mapEl) mapEl.classList.toggle("picking-mode", mode !== "normal");
+    if (fireBtn) {
+      fireBtn.classList.toggle("active", mode === "set_fire");
+      fireBtn.textContent = mode === "set_fire" ? "⏳ 點地圖設火點" : "🔥 移動火點";
+    }
+    if (pickBtn) {
+      pickBtn.textContent =
+        mode === "pick_truck_pos"
+          ? "⏳ 請點擊左側指揮官地圖設定位置..."
+          : "🗺️ 在指揮官地圖點選此車位置（無 GPS 測試用）";
+    }
+  }
+
   function initMap() {
     if (!window.L || map) return;
     const d = DISTRICTS[state.activeDistrict];
     map = L.map("tacticalMap", { zoomControl: true }).setView(d.center, d.zoom);
+    canvasRenderer = L.canvas({ padding: 0.5 });
 
     L.tileLayer("https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png", {
       attribution: "&copy; OpenStreetMap",
@@ -138,74 +142,92 @@
     linkLayer = L.layerGroup().addTo(map);
     truckLayer = L.layerGroup().addTo(map);
 
-    map.on("click", async (e) => {
+    fireMarker = L.marker([state.fireZone.lat, state.fireZone.lng], {
+      draggable: true,
+      zIndexOffset: 900,
+      icon: L.divIcon({
+        className: "leaflet-truck-marker",
+        html: `<div class="fire-pin-badge" title="可直接拖曳移動火點">🔥 火點</div>`,
+        iconSize: [0, 0]
+      })
+    }).addTo(map);
+
+    fireMarker.on("dragend", (e) => {
+      const pos = e.target.getLatLng();
+      state.fireZone = { lat: Number(pos.lat.toFixed(7)), lng: Number(pos.lng.toFixed(7)) };
+      saveFireZone(state.fireZone);
+      renderDynamicMapLayers();
+    });
+
+    map.on("click", (e) => {
       const { lat, lng } = e.latlng;
       if (state.mapMode === "set_fire") {
-        state.fireZone = { lat, lng };
-        state.mapMode = "normal";
-        document.getElementById("btnSetFireMode").classList.remove("active");
-        renderMapLayers();
+        state.fireZone = { lat: Number(lat.toFixed(7)), lng: Number(lng.toFixed(7)) };
+        saveFireZone(state.fireZone);
+        setMapMode("normal");
+        renderDynamicMapLayers();
       } else if (state.mapMode === "pick_truck_pos") {
         const v = state.vehicles[state.activeTruckVehicle];
-        state.mapMode = "normal";
-        document.getElementById("btnPickMapPos").textContent = "🗺️ 在指揮官地圖點選此車位置（無 GPS 測試用）";
+        setMapMode("normal");
         if (v) {
           v.gpsLat = Number(lat.toFixed(7));
           v.gpsLng = Number(lng.toFixed(7));
           v.gpsUpdatedAt = now();
-          await onVehicleStateChanged(v, "gps_update", "車輛位置", `${v.gpsLat}, ${v.gpsLng}`);
+          onVehicleStateChanged(v, "gps_update", "車輛位置", `${v.gpsLat}, ${v.gpsLng}`);
         }
       }
     });
   }
 
-  function renderMapLayers() {
-    if (!map) return;
+  function renderHydrantLayer() {
+    if (!map || !hydrantLayer) return;
     hydrantLayer.clearLayers();
-    linkLayer.clearLayers();
-    truckLayer.clearLayers();
 
-    // 1. Fire Zone marker
-    if (fireMarker) map.removeLayer(fireMarker);
-    fireMarker = L.marker([state.fireZone.lat, state.fireZone.lng], {
-      icon: L.divIcon({
-        className: "leaflet-truck-marker",
-        html: `<div class="fire-pin-badge">🔥 火點</div>`,
-        iconSize: [0, 0]
-      })
-    }).addTo(map);
-
-    // Track which hydrants are actively used by trucks
     const usedHydrantIds = new Set(
       Object.values(state.vehicles)
         .filter((v) => v.sourceType === "hydrant" && v.sourceId)
         .map((v) => v.sourceId)
     );
 
-    // 2. Real Hydrant Markers
     state.hydrants.forEach((h) => {
       const isUsed = usedHydrantIds.has(h.id);
       const marker = L.circleMarker([h.lat, h.lng], {
+        renderer: canvasRenderer,
         radius: isUsed ? 8 : 5,
         color: isUsed ? "#ffffff" : "#06b6d4",
         weight: isUsed ? 2.5 : 1.5,
         fillColor: isUsed ? "#22c55e" : "#06b6d4",
-        fillOpacity: isUsed ? 0.95 : 0.78
+        fillOpacity: isUsed ? 0.95 : 0.8
       });
-      const distFire = haversineMeters(h.lat, h.lng, state.fireZone.lat, state.fireZone.lng);
-      marker.bindPopup(
-        `<strong>💧 ${h.label}</strong><br/>型式：${h.hydrantType}${h.diameterMm ? ` (${h.diameterMm}mm)` : ""}<br/>距火點：約 ${distFire} m<br/>來源：${h.source}`
-      );
+
+      marker.on("click", () => {
+        const distFire = haversineMeters(h.lat, h.lng, state.fireZone.lat, state.fireZone.lng);
+        marker
+          .bindPopup(
+            `<strong>💧 ${h.label}</strong><br/>型式：${h.hydrantType}${h.diameterMm ? ` (${h.diameterMm}mm)` : ""}<br/>距火點：約 ${distFire} m<br/>來源：${h.source}`
+          )
+          .openPopup();
+      });
+
       marker.addTo(hydrantLayer);
     });
+  }
 
-    // 3. Water Relay Lines (Hydrant -> Truck -> Truck -> Fire)
-    const hydrantMap = new Map(state.hydrants.map((h) => [h.id, h]));
+  function renderDynamicMapLayers() {
+    if (!map) return;
+    linkLayer.clearLayers();
+    truckLayer.clearLayers();
 
+    if (fireMarker) {
+      fireMarker.setLatLng([state.fireZone.lat, state.fireZone.lng]);
+    }
+
+    const hydrantMap = new Map(state.allHydrants.map((h) => [h.id, h]));
+
+    // 1. Water Relay Lines
     Object.values(state.vehicles).forEach((v) => {
       if (v.gpsLat == null || v.gpsLng == null) return;
 
-      // Intake line (from hydrant or relay truck)
       if (v.sourceType === "hydrant" && v.sourceId && hydrantMap.has(v.sourceId)) {
         const h = hydrantMap.get(v.sourceId);
         L.polyline(
@@ -238,7 +260,6 @@
         }
       }
 
-      // Attack line to fire zone
       if (v.targetType === "fire" && (v.supplyState === "供水中" || v.hoseCount > 0)) {
         const active = v.supplyState === "供水中";
         L.polyline(
@@ -258,7 +279,7 @@
       }
     });
 
-    // 4. Truck Markers
+    // 2. Truck Markers
     Object.values(state.vehicles).forEach((v) => {
       if (v.gpsLat == null || v.gpsLng == null) return;
       const pct = v.tankCapacity > 0 ? Math.round((v.tankLiters / v.tankCapacity) * 100) : 0;
@@ -280,50 +301,34 @@
       const m = L.marker([v.gpsLat, v.gpsLng], { icon });
       m.on("click", () => {
         state.selectedCommanderVehicle = v.id;
-        renderCommanderPanel();
+        renderCommanderPanel(false);
       });
       m.addTo(truckLayer);
     });
   }
 
-  // ==================== Real Hydrants (OSM Overpass + Supabase) ====================
-  function loadCachedHydrants(districtKey) {
-    try {
-      const raw = localStorage.getItem(`${HYDRANT_CACHE_KEY}_${districtKey}`);
-      if (raw) return JSON.parse(raw);
-    } catch (_) {}
-    return [];
+  // ==================== Real Hydrants (Bundled NTPC + OSM + Supabase) ====================
+  function filterHydrantsForDistrict(districtKey) {
+    const d = DISTRICTS[districtKey] || DISTRICTS.tucheng;
+    state.hydrants = state.allHydrants.filter((h) => inBbox(h.lat, h.lng, d.bbox));
+    state.hydrantSourceNote = `${d.name} 真實消防栓 ${state.hydrants.length} 支`;
+    updateHydrantBadge();
+    renderHydrantLayer();
+    renderTruckPanel();
   }
 
-  function saveCachedHydrants(districtKey, list) {
-    try {
-      localStorage.setItem(`${HYDRANT_CACHE_KEY}_${districtKey}`, JSON.stringify(list));
-    } catch (_) {}
-  }
-
-  async function loadHydrantsForDistrict(districtKey, forceNetwork = false) {
+  async function refreshHydrantsFromNetwork(districtKey) {
     const d = DISTRICTS[districtKey] || DISTRICTS.tucheng;
     const badge = document.getElementById("hydrantCountBadge");
     if (badge) {
       badge.className = "pill pill-blue";
-      badge.textContent = `正在載入 ${d.name} 消防栓...`;
+      badge.textContent = `正在更新 ${d.name} 消防栓...`;
     }
 
-    // 1. Load cached first for instant UI
-    const cached = loadCachedHydrants(districtKey);
-    if (cached.length > 0 && !forceNetwork) {
-      state.hydrants = cached;
-      state.hydrantSourceNote = `${d.name} 快取 (${cached.length} 支)`;
-      updateHydrantBadge();
-      renderMapLayers();
-      renderTruckPanel();
-    }
-
-    // 2. Load from Supabase hydrants table (if any)
     const dbHydrants = [];
     if (sb) {
       const { data } = await sb.from("hydrants").select("*").limit(500);
-      if (data && data.length > 0) {
+      if (data) {
         data.forEach((row) => {
           dbHydrants.push({
             id: row.id,
@@ -338,30 +343,23 @@
       }
     }
 
-    // 3. Query OSM Overpass API
     const [south, west, north, east] = d.bbox;
-    const query = `[out:json][timeout:18];node["emergency"="fire_hydrant"](${south},${west},${north},${east});out body;`;
-    const endpoints = [
-      "https://overpass-api.de/api/interpreter",
-      "https://overpass.kumi.systems/api/interpreter"
-    ];
-
+    const query = `[out:json][timeout:15];node["emergency"="fire_hydrant"](${south},${west},${north},${east});out body;`;
     let osmHydrants = [];
-    for (const url of endpoints) {
-      try {
-        const controller = new AbortController();
-        const timer = setTimeout(() => controller.abort(), 16000);
-        const resp = await fetch(url, {
-          method: "POST",
-          headers: { "Content-Type": "application/x-www-form-urlencoded" },
-          body: `data=${encodeURIComponent(query)}`,
-          signal: controller.signal
-        });
-        clearTimeout(timer);
 
-        if (!resp.ok) continue;
+    try {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 14000);
+      const resp = await fetch("https://overpass.openstreetmap.fr/api/interpreter", {
+        method: "POST",
+        headers: { "Content-Type": "application/x-www-form-urlencoded" },
+        body: `data=${encodeURIComponent(query)}`,
+        signal: controller.signal
+      });
+      clearTimeout(timer);
+      if (resp.ok) {
         const json = await resp.json();
-        if (json && Array.isArray(json.elements)) {
+        if (Array.isArray(json.elements)) {
           osmHydrants = json.elements.map((el) => {
             const tags = el.tags || {};
             const typeRaw = tags["fire_hydrant:type"];
@@ -375,36 +373,26 @@
               lng: el.lon,
               hydrantType,
               diameterMm: Number.isNaN(dia) ? null : dia,
-              label: street ? `${street} (${hydrantType})` : `${d.name} #${String(el.id).slice(-4)}`,
+              label: street ? `${street} (${hydrantType})` : `OSM #${String(el.id).slice(-4)} (${hydrantType})`,
               source: "OSM 真實圖資"
             };
           });
-          break;
         }
-      } catch (_) {
-        // try next mirror
       }
+    } catch (_) {}
+
+    if (dbHydrants.length > 0 || osmHydrants.length > 0) {
+      const merged = new Map();
+      state.allHydrants.forEach((h) => merged.set(h.id, h));
+      osmHydrants.forEach((h) => merged.set(h.id, h));
+      dbHydrants.forEach((h) => merged.set(h.id, h));
+      state.allHydrants = Array.from(merged.values());
+      try {
+        localStorage.setItem(HYDRANT_CACHE_KEY, JSON.stringify(state.allHydrants));
+      } catch (_) {}
     }
 
-    const mergedMap = new Map();
-    [...dbHydrants, ...osmHydrants].forEach((h) => mergedMap.set(h.id, h));
-    const merged = Array.from(mergedMap.values());
-
-    if (merged.length > 0) {
-      state.hydrants = merged;
-      saveCachedHydrants(districtKey, merged);
-      state.hydrantSourceNote = `${d.name} 真實消防栓 ${merged.length} 支`;
-    } else if (cached.length > 0) {
-      state.hydrants = cached;
-      state.hydrantSourceNote = `${d.name} 離線快取 ${cached.length} 支`;
-    } else {
-      state.hydrants = [];
-      state.hydrantSourceNote = `${d.name} 暫無 OSM 資料（可點重試）`;
-    }
-
-    updateHydrantBadge();
-    renderMapLayers();
-    renderTruckPanel();
+    filterHydrantsForDistrict(districtKey);
   }
 
   function updateHydrantBadge() {
@@ -418,10 +406,9 @@
   async function loadFromSupabase() {
     if (!sb) return;
 
-    const [vehRes, stateRes, cmdRes, logRes] = await Promise.all([
+    const [vehRes, stateRes, logRes] = await Promise.all([
       sb.from("vehicles").select("*").order("id"),
       sb.from("vehicle_current_state").select("*"),
-      sb.from("commands").select("*").order("version", { ascending: false }),
       sb.from("command_logs").select("*").order("created_at", { ascending: false }).limit(30)
     ]);
 
@@ -434,13 +421,6 @@
     const stateMap = {};
     (stateRes.data || []).forEach((s) => {
       stateMap[s.vehicle_id] = s;
-    });
-
-    const latestCmdMap = {};
-    (cmdRes.data || []).forEach((c) => {
-      if (!latestCmdMap[c.vehicle_id]) {
-        latestCmdMap[c.vehicle_id] = mapDbCommand(c);
-      }
     });
 
     const fallbackCoords = {
@@ -475,8 +455,7 @@
         network: localNet,
         lastSyncAt: s.last_sync_at ? new Date(s.last_sync_at).getTime() : now(),
         pendingReportSync: outbox.length > 0,
-        outbox,
-        command: latestCmdMap[v.id] || null
+        outbox
       };
     });
 
@@ -487,12 +466,6 @@
       vehicleId: l.vehicle_id || "全場",
       note: l.note
     }));
-
-    for (const v of Object.values(state.vehicles)) {
-      if (v.network !== "offline" && v.command && v.command.status === "pending_delivery" && !v.command.deliveredAt) {
-        await ackCommandDelivery(v);
-      }
-    }
 
     renderAll();
   }
@@ -528,22 +501,6 @@
       )
       .on(
         "postgres_changes",
-        { event: "*", schema: "public", table: "commands" },
-        async (payload) => {
-          const row = payload.new;
-          if (!row || !state.vehicles[row.vehicle_id]) return;
-          const v = state.vehicles[row.vehicle_id];
-          const incoming = mapDbCommand(row);
-          if (v.command && incoming.version < v.command.version) return;
-          v.command = incoming;
-          renderAll();
-          if (v.network !== "offline" && incoming.status === "pending_delivery" && !incoming.deliveredAt) {
-            await ackCommandDelivery(v);
-          }
-        }
-      )
-      .on(
-        "postgres_changes",
         { event: "INSERT", schema: "public", table: "command_logs" },
         (payload) => {
           const l = payload.new;
@@ -555,7 +512,7 @@
             vehicleId: l.vehicle_id || "全場",
             note: l.note
           });
-          renderCommanderPanel();
+          renderCommanderPanel(false);
         }
       )
       .subscribe((status) => {
@@ -576,80 +533,12 @@
     el.className = `pill ${pillClass}`;
   }
 
-  // ==================== Command Lifecycle ====================
-  async function issueCommand(vehicleId, cmdText) {
-    if (!sb) return;
-    const { data, error } = await sb.rpc("issue_command", {
-      p_vehicle_id: vehicleId,
-      p_command_state: cmdText
-    });
-    if (error) return console.error("發布命令失敗:", error);
-
-    const v = state.vehicles[vehicleId];
-    if (v && data) {
-      v.command = mapDbCommand(data);
-      renderAll();
-      if (v.network !== "offline") await ackCommandDelivery(v);
-    }
-  }
-
-  async function ackCommandDelivery(v) {
-    if (!sb || !v.command || v.command.deliveredAt || v.command.status === "cancelled") return;
-    const tIso = isoNow();
-    const satisfied = isStateSatisfied(v, v.command.text);
-
-    const { data, error } = await sb
-      .from("commands")
-      .update({
-        delivered_at: tIso,
-        command_status: satisfied ? "satisfied" : "pending_execution",
-        satisfied_on_arrival: satisfied,
-        satisfied_at: satisfied ? tIso : null,
-        central_confirmed_at: satisfied ? tIso : null
-      })
-      .eq("id", v.command.id)
-      .eq("command_status", "pending_delivery")
-      .select()
-      .single();
-
-    if (!error && data) {
-      v.command = mapDbCommand(data);
-      renderAll();
-    }
-  }
-
-  async function cancelCommand(vehicleId) {
-    const v = state.vehicles[vehicleId];
-    if (!sb || !v || !v.command) return;
-    const { data, error } = await sb
-      .from("commands")
-      .update({ command_status: "cancelled", cancelled_at: isoNow() })
-      .eq("id", v.command.id)
-      .select()
-      .single();
-    if (!error && data) {
-      v.command = mapDbCommand(data);
-      renderAll();
-    }
-  }
-
-  // ==================== Vehicle State Update + Outbox ====================
-  async function onVehicleStateChanged(v, eventType, fieldLabel, newValue) {
+  // ==================== Optimistic State Update + Outbox ====================
+  function onVehicleStateChanged(v, eventType, fieldLabel, newValue) {
     const t = now();
     const tIso = new Date(t).toISOString();
     const seq = nextSeq();
     const eventId = `evt-${v.id}-${BOOT_SESSION_ID}-${seq}`;
-
-    if (v.command && v.command.deliveredAt && v.command.status !== "cancelled") {
-      if (isStateSatisfied(v, v.command.text)) {
-        if (!v.command.satisfiedAt) v.command.satisfiedAt = t;
-        v.command.status = "satisfied";
-      } else {
-        v.command.satisfiedAt = null;
-        v.command.centralConfirmedAt = null;
-        v.command.status = "pending_execution";
-      }
-    }
 
     const evtPacket = {
       event_id: eventId,
@@ -686,63 +575,49 @@
       return;
     }
 
-    await syncVehiclePacketToCentral(v, evtPacket);
+    // Optimistic UI: update immediately before network round-trips!
+    v.lastSyncAt = t;
     renderAll();
+    syncVehiclePacketToCentral(v, evtPacket);
   }
 
   async function syncVehiclePacketToCentral(v, evtPacket) {
     if (!sb) return;
     const tIso = isoNow();
 
-    await sb.from("event_logs").upsert(evtPacket, { onConflict: "event_id", ignoreDuplicates: true });
-
-    await sb.from("vehicle_current_state").upsert({
-      vehicle_id: v.id,
-      duty_state: v.dutyState,
-      supply_state: v.supplyState,
-      refill_state: v.refillState,
-      hose_count: v.hoseCount,
-      tank_liters: v.tankLiters,
-      gps_lat: v.gpsLat,
-      gps_lng: v.gpsLng,
-      source_type: v.sourceType,
-      source_id: v.sourceId,
-      source_label: v.sourceLabel,
-      target_type: v.targetType,
-      target_id: v.targetId,
-      network_mode: v.network,
-      last_event_id: evtPacket.event_id,
-      last_boot_session_id: BOOT_SESSION_ID,
-      last_sequence_number: evtPacket.sequence_number,
-      last_sync_at: tIso,
-      updated_at: tIso
-    });
-
-    await sb.from("sync_logs").insert({
-      event_id: evtPacket.event_id,
-      source_vehicle_id: v.id,
-      relay_vehicle_id: v.network === "relay" ? "B-02" : null,
-      ack_stage: "central_received"
-    });
+    await Promise.all([
+      sb.from("event_logs").upsert(evtPacket, { onConflict: "event_id", ignoreDuplicates: true }),
+      sb.from("vehicle_current_state").upsert({
+        vehicle_id: v.id,
+        duty_state: v.dutyState,
+        supply_state: v.supplyState,
+        refill_state: v.refillState,
+        hose_count: v.hoseCount,
+        tank_liters: v.tankLiters,
+        gps_lat: v.gpsLat,
+        gps_lng: v.gpsLng,
+        source_type: v.sourceType,
+        source_id: v.sourceId,
+        source_label: v.sourceLabel,
+        target_type: v.targetType,
+        target_id: v.targetId,
+        network_mode: v.network,
+        last_event_id: evtPacket.event_id,
+        last_boot_session_id: BOOT_SESSION_ID,
+        last_sequence_number: evtPacket.sequence_number,
+        last_sync_at: tIso,
+        updated_at: tIso
+      }),
+      sb.from("sync_logs").insert({
+        event_id: evtPacket.event_id,
+        source_vehicle_id: v.id,
+        relay_vehicle_id: v.network === "relay" ? "B-02" : null,
+        ack_stage: "central_received"
+      })
+    ]);
 
     v.lastSyncAt = now();
     v.pendingReportSync = false;
-
-    if (v.command && v.command.deliveredAt && v.command.status !== "cancelled") {
-      const satisfied = isStateSatisfied(v, v.command.text);
-      const { data } = await sb
-        .from("commands")
-        .update({
-          command_status: satisfied ? "satisfied" : "pending_execution",
-          satisfied_at: satisfied ? (v.command.satisfiedAt ? new Date(v.command.satisfiedAt).toISOString() : tIso) : null,
-          central_confirmed_at: satisfied ? tIso : null
-        })
-        .eq("id", v.command.id)
-        .select()
-        .single();
-
-      if (data) v.command = mapDbCommand(data);
-    }
   }
 
   async function setVehicleNetwork(vehicleId, netMode) {
@@ -751,6 +626,7 @@
     v.network = netMode;
     localMeta.networkModes[vehicleId] = netMode;
     saveLocalMeta();
+    renderAll();
 
     if (netMode !== "offline" && sb) {
       if (v.outbox.length > 0) {
@@ -759,19 +635,16 @@
         localMeta.outboxes[vehicleId] = [];
         saveLocalMeta();
         for (const pkt of queued) await syncVehiclePacketToCentral(v, pkt);
+        renderAll();
       } else {
         await sb
           .from("vehicle_current_state")
           .update({ network_mode: netMode, last_sync_at: isoNow() })
           .eq("vehicle_id", vehicleId);
       }
-      if (v.command && !v.command.deliveredAt && v.command.status === "pending_delivery") {
-        await ackCommandDelivery(v);
-      }
     } else if (netMode === "offline" && sb) {
       await sb.from("vehicle_current_state").update({ network_mode: "offline" }).eq("vehicle_id", vehicleId);
     }
-    renderAll();
   }
 
   // ==================== 10s Debounced Stepper ====================
@@ -818,11 +691,12 @@
           field === "hose" ? `${v.hoseCount} 條` : `${v.tankLiters} L`
         );
       } else {
-        renderTruckPanel();
+        updateTickTextOnly();
       }
     }, 10000);
 
     renderTruckPanel();
+    renderCommanderPanel(true);
   }
 
   // ==================== Driver GPS ====================
@@ -837,7 +711,7 @@
 
     btn.textContent = "📍 定位中...";
     navigator.geolocation.getCurrentPosition(
-      async (pos) => {
+      (pos) => {
         v.gpsLat = Number(pos.coords.latitude.toFixed(7));
         v.gpsLng = Number(pos.coords.longitude.toFixed(7));
         v.gpsUpdatedAt = now();
@@ -846,7 +720,7 @@
           btn.textContent = "📍 定位車位";
         }, 2000);
         if (map) map.setView([v.gpsLat, v.gpsLng], 16);
-        await onVehicleStateChanged(v, "gps_update", "車輛位置", `${v.gpsLat}, ${v.gpsLng}`);
+        onVehicleStateChanged(v, "gps_update", "車輛位置", `${v.gpsLat}, ${v.gpsLng}`);
       },
       () => {
         btn.textContent = "📍 定位失敗";
@@ -870,10 +744,7 @@
       return;
     }
 
-    // Find terminal vehicles (attacking fire or not relaying to another truck)
     const chains = [];
-    const visited = new Set();
-
     vehicles.forEach((v) => {
       if (v.targetType !== "fire") return;
       const chain = [];
@@ -883,18 +754,15 @@
 
       while (cur && !guard.has(cur.id)) {
         guard.add(cur.id);
-        visited.add(cur.id);
         const pct = cur.tankCapacity > 0 ? Math.round((cur.tankLiters / cur.tankCapacity) * 100) : 0;
         if (pct < 20 || cur.network === "offline" || (cur !== v && cur.supplyState !== "供水中")) {
           hasWarn = true;
         }
         chain.unshift({
-          type: "vehicle",
-          label: `🚒 ${cur.id} (${cur.tankLiters}L·${pct}%)`,
-          warn: cur.supplyState !== "供水中" || pct < 20
+          label: `🚒 ${cur.id} (${cur.tankLiters}L·${pct}%)`
         });
         if (cur.sourceType === "hydrant" && cur.sourceLabel) {
-          chain.unshift({ type: "hydrant", label: `💧 ${cur.sourceLabel}` });
+          chain.unshift({ label: `💧 ${cur.sourceLabel}` });
           break;
         } else if (cur.sourceType === "vehicle" && cur.sourceId && state.vehicles[cur.sourceId]) {
           cur = state.vehicles[cur.sourceId];
@@ -903,10 +771,7 @@
         }
       }
 
-      chain.push({
-        type: "fire",
-        label: `🔥 ${v.hoseCount} 條水線 (${v.supplyState})`
-      });
+      chain.push({ label: `🔥 ${v.hoseCount} 條水線 (${v.supplyState})` });
       chains.push({ chain, hasWarn });
     });
 
@@ -923,9 +788,11 @@
       .join("");
   }
 
-  function renderCommanderPanel() {
+  function renderCommanderPanel(updateMap = true) {
     const t = now();
-    renderMapLayers();
+    if (updateMap) {
+      renderDynamicMapLayers();
+    }
     renderRelayChains();
 
     const tbody = document.getElementById("vehicleTableBody");
@@ -935,7 +802,7 @@
       tr.className = `vehicle-row ${v.id === state.selectedCommanderVehicle ? "selected" : ""}`;
       tr.onclick = () => {
         state.selectedCommanderVehicle = v.id;
-        renderCommanderPanel();
+        renderCommanderPanel(true);
       };
 
       const pct = v.tankCapacity > 0 ? Math.round((v.tankLiters / v.tankCapacity) * 100) : 0;
@@ -966,89 +833,10 @@
           </div>
         </td>
         <td class="muted">${srcText} ➔ ${tgtText}</td>
-        <td>${netPill} <span class="muted">${ageSec}s · ${gpsTag}</span></td>
+        <td>${netPill} <span class="muted"><span class="age-sec" data-vid="${v.id}">${ageSec}s</span> · ${gpsTag}</span></td>
       `;
       tbody.appendChild(tr);
     });
-
-    const monitorBody = document.getElementById("commandMonitorBody");
-    monitorBody.innerHTML = "";
-    const thresholds = getThresholds();
-    let hasMonitorRows = false;
-
-    Object.values(state.vehicles).forEach((v) => {
-      const cmd = v.command;
-      if (!cmd || cmd.status === "cancelled" || cmd.status === "superseded") return;
-      hasMonitorRows = true;
-
-      const tr = document.createElement("tr");
-      tr.className = "monitor-row";
-      tr.onclick = () => {
-        state.selectedCommanderVehicle = v.id;
-        renderCommanderPanel();
-      };
-
-      let statusHtml = "";
-      let undeliveredMs = null;
-      let unhandledMs = null;
-      let actionHint = "—";
-
-      if (!cmd.deliveredAt) {
-        undeliveredMs = t - cmd.issuedAt;
-        statusHtml = `<span class="pill pill-red">尚未接收</span>`;
-        const sec = undeliveredMs / 1000;
-        if (sec >= thresholds.critical) {
-          tr.classList.add("row-flash-danger");
-          actionHint = `<span class="radio-hint">⚠️ 建議無線電確認通訊</span>`;
-        } else if (sec >= thresholds.warn) {
-          tr.classList.add("row-flash-warn");
-          actionHint = `<span class="pill pill-amber">等待過久，留意連線</span>`;
-        } else {
-          actionHint = `<span class="muted">正常等待送達</span>`;
-        }
-      } else if (cmd.status === "pending_execution") {
-        undeliveredMs = cmd.deliveredAt - cmd.issuedAt;
-        unhandledMs = t - cmd.deliveredAt;
-        statusHtml = `<span class="pill pill-amber">尚未處理</span>`;
-        const sec = unhandledMs / 1000;
-        if (sec >= thresholds.critical) {
-          tr.classList.add("row-flash-danger");
-          actionHint = `<span class="radio-hint">⚠️ 建議無線電確認現場</span>`;
-        } else if (sec >= thresholds.warn) {
-          tr.classList.add("row-flash-warn");
-          actionHint = `<span class="pill pill-amber">等待過久，留意執行</span>`;
-        } else {
-          actionHint = `<span class="muted">單位已收到，待狀態符合</span>`;
-        }
-      } else if (cmd.status === "satisfied" && !cmd.centralConfirmedAt) {
-        undeliveredMs = cmd.deliveredAt - cmd.issuedAt;
-        unhandledMs = t - cmd.deliveredAt;
-        statusHtml = `<span class="pill pill-purple">回報待同步</span>`;
-        tr.classList.add("row-flash-warn");
-        actionHint = `<span class="muted">單位已更新，待資料回傳</span>`;
-      } else if (cmd.status === "satisfied") {
-        undeliveredMs = cmd.deliveredAt - cmd.issuedAt;
-        unhandledMs = cmd.satisfiedAt - cmd.deliveredAt;
-        statusHtml = `<span class="pill pill-green">已符合</span>`;
-        actionHint = `<span class="muted">自動比對完成 (v${cmd.version})</span>`;
-      }
-
-      tr.innerHTML = `
-        <td><strong>${v.id}</strong></td>
-        <td><strong>${cmd.text}</strong> <span class="muted">v${cmd.version}</span></td>
-        <td>${statusHtml}</td>
-        <td>${formatDuration(undeliveredMs)}</td>
-        <td>${formatDuration(unhandledMs)}</td>
-        <td>${actionHint}</td>
-      `;
-      monitorBody.appendChild(tr);
-    });
-
-    if (!hasMonitorRows) {
-      monitorBody.innerHTML = `<tr><td colspan="6" class="muted" style="text-align:center;">目前無進行中的指揮要求，請於下方選擇車輛發布指令。</td></tr>`;
-    }
-
-    document.getElementById("selectedVehicleLabel").textContent = `目標：${state.selectedCommanderVehicle}`;
 
     document.getElementById("commandLogList").innerHTML = state.logs
       .map(
@@ -1092,42 +880,6 @@
       headerBadge.textContent = "● 離線中";
     }
 
-    // Command Banner with 1-tap quick execute
-    const banner = document.getElementById("truckCommandBanner");
-    const badge = document.getElementById("truckCmdBadge");
-    const verEl = document.getElementById("truckCmdVersion");
-    const mainEl = document.getElementById("truckCmdMain");
-    const quickBtn = document.getElementById("btnCmdQuickExecute");
-
-    banner.className = "command-banner";
-    quickBtn.classList.add("hidden");
-    const cmd = v.command;
-
-    if (!cmd || cmd.status === "cancelled" || cmd.status === "superseded") {
-      banner.classList.add("compact");
-      badge.innerHTML = `<span class="pill pill-gray">✓ 目前無待執行指令</span>`;
-      verEl.textContent = "";
-      mainEl.textContent = "";
-    } else if (!cmd.deliveredAt) {
-      banner.classList.add("compact");
-      badge.innerHTML = `<span class="pill pill-gray">離線中（待連線同步新指令）</span>`;
-      verEl.textContent = "";
-      mainEl.textContent = "";
-    } else if (cmd.status === "pending_execution") {
-      banner.classList.add("flash-command");
-      badge.innerHTML = `<span class="pill pill-red">⚠️ 指揮官要求</span>`;
-      verEl.textContent = `v${cmd.version}`;
-      mainEl.textContent = cmd.text;
-      quickBtn.classList.remove("hidden");
-      quickBtn.textContent = `點此執行並回報：${cmd.text}`;
-      quickBtn.dataset.cmdText = cmd.text;
-    } else if (cmd.status === "satisfied") {
-      banner.classList.add("compact", "satisfied");
-      badge.innerHTML = `<span class="pill pill-green">✓ 已符合：${cmd.text}</span>`;
-      verEl.textContent = v.pendingReportSync ? "離線待傳" : `v${cmd.version}`;
-      mainEl.textContent = "";
-    }
-
     // 2-state big toggles
     document.querySelectorAll("#supplyBtnGroup .btn-big-state").forEach((b) => {
       b.className = "btn-big-state";
@@ -1165,27 +917,7 @@
     document.getElementById("truckGpsTime").textContent =
       v.gpsLat != null ? `📍 ${v.gpsLat.toFixed(4)}, ${v.gpsLng.toFixed(4)}` : "尚未定位";
 
-    // Debounce hints
-    const t = now();
-    const buf = debounceBuffers[vid];
-    const hoseHint = document.getElementById("hoseDebounceHint");
-    const tankHint = document.getElementById("tankDebounceHint");
-
-    if (buf?.hose?.timer) {
-      const rem = Math.max(0, Math.ceil((buf.hose.deadline - t) / 1000));
-      const sign = buf.hose.delta >= 0 ? `+${buf.hose.delta}` : buf.hose.delta;
-      hoseHint.textContent = buf.hose.delta === 0 ? `已回原值 (${rem}s)` : `${rem}s 後傳送 (${sign} 條)`;
-    } else {
-      hoseHint.textContent = "";
-    }
-
-    if (buf?.tank?.timer) {
-      const rem = Math.max(0, Math.ceil((buf.tank.deadline - t) / 1000));
-      const sign = buf.tank.delta >= 0 ? `+${buf.tank.delta}` : buf.tank.delta;
-      tankHint.textContent = buf.tank.delta === 0 ? `已回原值 (${rem}s)` : `${rem}s 後傳送 (${sign} L)`;
-    } else {
-      tankHint.textContent = "";
-    }
+    updateTickTextOnly();
 
     // Water Relay Pickers
     document.getElementById("currentSourceLabel").textContent = v.sourceLabel || "無／自車水箱";
@@ -1196,13 +928,13 @@
     const detailRow = document.getElementById("sourceDetailRow");
     if (v.sourceType === "hydrant") {
       detailRow.classList.remove("hidden");
-      const nearest = [...state.hydrants]
+      const nearest = [...state.allHydrants]
         .map((h) => ({ ...h, dist: haversineMeters(v.gpsLat, v.gpsLng, h.lat, h.lng) }))
         .sort((a, b) => a.dist - b.dist)
         .slice(0, 4);
 
       if (nearest.length === 0) {
-        detailRow.innerHTML = `<span class="muted">目前無消防栓圖資，請於指揮官地圖載入區域消防栓。</span>`;
+        detailRow.innerHTML = `<span class="muted">目前無消防栓圖資。</span>`;
       } else {
         detailRow.innerHTML = nearest
           .map(
@@ -1217,6 +949,7 @@
             v.sourceType = "hydrant";
             v.sourceId = btn.dataset.hydrantId;
             v.sourceLabel = btn.dataset.hydrantLabel;
+            renderHydrantLayer();
             onVehicleStateChanged(v, "state_change", "進水來源", v.sourceLabel);
           };
         });
@@ -1259,7 +992,6 @@
       b.classList.toggle("active", isActive);
     });
 
-    // Offline queue box (only visible when offline or queued)
     const qBox = document.getElementById("truckQueueBox");
     if (v.network === "offline" || v.outbox.length > 0) {
       qBox.classList.remove("hidden");
@@ -1271,7 +1003,6 @@
       qBox.classList.add("hidden");
     }
 
-    // Demo drawer active states
     document.querySelectorAll("#truckSelector .truck-btn").forEach((btn) => {
       btn.classList.toggle("active", btn.dataset.vid === vid);
     });
@@ -1285,8 +1016,39 @@
     });
   }
 
+  // Lightweight 1-second timer: ONLY updates seconds & debounce hints (zero map/DOM rebuild!)
+  function updateTickTextOnly() {
+    const t = now();
+    document.querySelectorAll(".age-sec").forEach((el) => {
+      const v = state.vehicles[el.dataset.vid];
+      if (v) el.textContent = `${Math.max(0, Math.floor((t - v.lastSyncAt) / 1000))}s`;
+    });
+
+    const buf = debounceBuffers[state.activeTruckVehicle];
+    const hoseHint = document.getElementById("hoseDebounceHint");
+    const tankHint = document.getElementById("tankDebounceHint");
+    if (hoseHint) {
+      if (buf?.hose?.timer) {
+        const rem = Math.max(0, Math.ceil((buf.hose.deadline - t) / 1000));
+        const sign = buf.hose.delta >= 0 ? `+${buf.hose.delta}` : buf.hose.delta;
+        hoseHint.textContent = buf.hose.delta === 0 ? `已回原值 (${rem}s)` : `${rem}s 後傳送 (${sign} 條)`;
+      } else {
+        hoseHint.textContent = "";
+      }
+    }
+    if (tankHint) {
+      if (buf?.tank?.timer) {
+        const rem = Math.max(0, Math.ceil((buf.tank.deadline - t) / 1000));
+        const sign = buf.tank.delta >= 0 ? `+${buf.tank.delta}` : buf.tank.delta;
+        tankHint.textContent = buf.tank.delta === 0 ? `已回原值 (${rem}s)` : `${rem}s 後傳送 (${sign} L)`;
+      } else {
+        tankHint.textContent = "";
+      }
+    }
+  }
+
   function renderAll() {
-    renderCommanderPanel();
+    renderCommanderPanel(true);
     renderTruckPanel();
   }
 
@@ -1322,33 +1084,20 @@
       state.activeDistrict = btn.dataset.district;
       const d = DISTRICTS[state.activeDistrict];
       if (map && d) map.setView(d.center, d.zoom);
-      loadHydrantsForDistrict(state.activeDistrict, false);
+      filterHydrantsForDistrict(state.activeDistrict);
     };
   });
 
   document.getElementById("btnReloadHydrants").onclick = () => {
-    loadHydrantsForDistrict(state.activeDistrict, true);
+    refreshHydrantsFromNetwork(state.activeDistrict);
   };
 
-  document.getElementById("btnSetFireMode").onclick = (e) => {
-    state.mapMode = state.mapMode === "set_fire" ? "normal" : "set_fire";
-    e.target.classList.toggle("active", state.mapMode === "set_fire");
+  document.getElementById("btnSetFireMode").onclick = () => {
+    setMapMode(state.mapMode === "set_fire" ? "normal" : "set_fire");
   };
 
-  document.getElementById("btnPickMapPos").onclick = (e) => {
-    state.mapMode = state.mapMode === "pick_truck_pos" ? "normal" : "pick_truck_pos";
-    e.target.textContent =
-      state.mapMode === "pick_truck_pos"
-        ? "⏳ 請點擊左側指揮官地圖設定位置..."
-        : "🗺️ 在指揮官地圖點選此車位置（無 GPS 測試用）";
-  };
-
-  document.getElementById("btnToggleThreshold").onclick = (e) => {
-    fastDemoThresholds = !fastDemoThresholds;
-    e.target.textContent = fastDemoThresholds
-      ? "警示門檻：Demo 快速 (10s / 20s)"
-      : "警示門檻：實務模擬 (60s / 120s)";
-    renderCommanderPanel();
+  document.getElementById("btnPickMapPos").onclick = () => {
+    setMapMode(state.mapMode === "pick_truck_pos" ? "normal" : "pick_truck_pos");
   };
 
   document.getElementById("btnResetDemo").onclick = async () => {
@@ -1416,19 +1165,9 @@
     ];
 
     await sb.from("vehicle_current_state").upsert(defaults);
-    await sb
-      .from("commands")
-      .update({ command_status: "cancelled", cancelled_at: isoNow() })
-      .in("command_status", ["pending_delivery", "pending_execution", "satisfied"]);
-
     await loadFromSupabase();
+    renderHydrantLayer();
   };
-
-  document.querySelectorAll(".btn-cmd[data-cmd]").forEach((btn) => {
-    btn.onclick = () => issueCommand(state.selectedCommanderVehicle, btn.dataset.cmd);
-  });
-
-  document.getElementById("btnCancelCmd").onclick = () => cancelCommand(state.selectedCommanderVehicle);
 
   document.getElementById("btnAddLog").onclick = async () => {
     const noteEl = document.getElementById("logNote");
@@ -1465,25 +1204,6 @@
     };
   });
 
-  document.getElementById("btnCmdQuickExecute").onclick = (e) => {
-    const v = state.vehicles[state.activeTruckVehicle];
-    if (!v) return;
-    const cmdText = e.target.dataset.cmdText;
-    if (cmdText === "開始供水") {
-      v.supplyState = "供水中";
-      onVehicleStateChanged(v, "state_change", "供水狀態", v.supplyState);
-    } else if (cmdText === "停止供水") {
-      v.supplyState = "已停止供水";
-      onVehicleStateChanged(v, "state_change", "供水狀態", v.supplyState);
-    } else if (cmdText === "開始補水") {
-      v.refillState = "補水中";
-      onVehicleStateChanged(v, "state_change", "補水狀態", v.refillState);
-    } else if (cmdText === "結束補水") {
-      v.refillState = "已結束補水";
-      onVehicleStateChanged(v, "state_change", "補水狀態", v.refillState);
-    }
-  };
-
   document.querySelectorAll("#supplyBtnGroup .btn-big-state").forEach((btn) => {
     btn.onclick = () => {
       const v = state.vehicles[state.activeTruckVehicle];
@@ -1516,6 +1236,7 @@
       if (srcType === "none") {
         v.sourceId = null;
         v.sourceLabel = "無／自車水箱";
+        renderHydrantLayer();
         onVehicleStateChanged(v, "state_change", "進水來源", v.sourceLabel);
       } else {
         renderTruckPanel();
@@ -1544,16 +1265,13 @@
     btn.onclick = () => setVehicleNetwork(state.activeTruckVehicle, btn.dataset.net);
   });
 
-  setInterval(() => {
-    renderCommanderPanel();
-    renderTruckPanel();
-  }, 1000);
+  setInterval(updateTickTextOnly, 1000);
 
   // Boot
   (async () => {
     initMap();
+    filterHydrantsForDistrict(state.activeDistrict);
     await loadFromSupabase();
     setupRealtime();
-    loadHydrantsForDistrict(state.activeDistrict, false);
   })();
 })();

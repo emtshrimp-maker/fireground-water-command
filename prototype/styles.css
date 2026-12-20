@@ -260,6 +260,12 @@ body {
   z-index: 1;
 }
 
+.tactical-map.picking-mode {
+  cursor: crosshair !important;
+  border: 2px solid var(--accent-amber);
+  box-shadow: 0 0 0 3px rgba(245, 158, 11, 0.35);
+}
+
 /* Custom Leaflet Truck & Fire Markers */
 .leaflet-truck-marker {
   background: transparent;

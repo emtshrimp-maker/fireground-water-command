@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>消防火場水源與車組協同指揮系統 — MVP 原型</title>
+  <title>消防火場水源與車組協同指揮系統 — 新北土樹三鶯</title>
   <link
     rel="stylesheet"
     href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css"
@@ -15,7 +15,7 @@
   <header class="topbar">
     <div class="topbar-title">
       <h1>消防火場水源與車組協同指揮系統</h1>
-      <span class="badge-mvp">新北土樹三鶯原型</span>
+      <span class="badge-mvp">新北土樹三鶯</span>
     </div>
 
     <div class="topbar-controls">
@@ -24,9 +24,6 @@
         <button class="view-tab" data-mode="commander">指揮官介面</button>
         <button class="view-tab" data-mode="truck">司機極簡介面</button>
       </div>
-      <button class="btn-small" id="btnToggleThreshold" title="切換命令等待警示門檻，方便測試閃爍與無線電提示">
-        警示門檻：Demo 快速 (10s / 20s)
-      </button>
       <button class="btn-small" id="btnResetDemo">重置示範資料</button>
     </div>
   </header>
@@ -43,20 +40,20 @@
         <!-- 真實地圖（新北市土城、樹林、三峽、鶯歌） -->
         <div class="card">
           <div class="card-title map-toolbar">
-            <span>🗺️ 火場水源與車輛分布圖（新北市土樹三鶯）</span>
+            <span>🗺️ 火場水源與車輛分布圖（可拖曳 🔥 火點或點擊「移動火點」）</span>
             <div class="district-bar" id="districtBar">
               <button class="btn-mini active" data-district="tucheng">土城</button>
               <button class="btn-mini" data-district="shulin">樹林</button>
               <button class="btn-mini" data-district="sanxia">三峽</button>
               <button class="btn-mini" data-district="yingge">鶯歌</button>
               <button class="btn-mini" data-district="all">四區全覽</button>
-              <button class="btn-mini" id="btnReloadHydrants" title="從 OpenStreetMap 重新抓取目前範圍消防栓">🔄 載入消防栓</button>
-              <button class="btn-mini" id="btnSetFireMode" title="點擊後再點地圖可移動火點位置">🔥 移動火點</button>
+              <button class="btn-mini" id="btnReloadHydrants" title="從 OpenStreetMap 重新抓取消防栓">🔄 更新消防栓</button>
+              <button class="btn-mini" id="btnSetFireMode" title="點擊後再點地圖任何位置即可設定火點">🔥 移動火點</button>
             </div>
           </div>
 
           <div class="map-meta-bar">
-            <span id="hydrantCountBadge" class="pill pill-blue">消防栓載入中...</span>
+            <span id="hydrantCountBadge" class="pill pill-green">消防栓準備中...</span>
             <span class="map-legend">
               <span><i class="dot dot-hydrant"></i>真實消防栓</span>
               <span><i class="dot dot-relay"></i>中繼／補水線</span>
@@ -80,7 +77,7 @@
         <div class="card">
           <div class="card-title">
             <span>🚒 消防車狀態與水量總覽</span>
-            <span class="muted">點選列可選取目標車輛</span>
+            <span class="muted">水量／水線為人工回報估計值</span>
           </div>
           <div class="table-wrap">
             <table>
@@ -100,48 +97,10 @@
           </div>
         </div>
 
-        <!-- 命令接收與處理時間監控 -->
-        <div class="card">
-          <div class="card-title">
-            <span>⏱️ 命令接收與處理時間監控</span>
-            <span class="muted">區分：尚未接收（通訊）／尚未處理（現場）／回報待同步</span>
-          </div>
-          <div class="table-wrap">
-            <table>
-              <thead>
-                <tr>
-                  <th>車輛</th>
-                  <th>最新指揮要求</th>
-                  <th>系統狀態</th>
-                  <th>未接收</th>
-                  <th>未處理</th>
-                  <th>提示與處置</th>
-                </tr>
-              </thead>
-              <tbody id="commandMonitorBody"></tbody>
-            </table>
-          </div>
-        </div>
-
-        <!-- 指揮命令發布面板 -->
-        <div class="card">
-          <div class="card-title">
-            <span>📡 發布標準化指揮要求</span>
-            <span id="selectedVehicleLabel" class="pill pill-blue">目標：A-01</span>
-          </div>
-          <div class="cmd-issue-grid">
-            <button class="btn-cmd" data-cmd="開始供水">開始供水</button>
-            <button class="btn-cmd" data-cmd="停止供水">停止供水</button>
-            <button class="btn-cmd" data-cmd="開始補水">開始補水</button>
-            <button class="btn-cmd" data-cmd="結束補水">結束補水</button>
-            <button class="btn-cmd cancel-btn" id="btnCancelCmd">取消目前命令</button>
-          </div>
-        </div>
-
         <!-- 指揮紀錄面板 -->
         <div class="card">
           <div class="card-title">
-            <span>📝 指揮紀錄（例外狀況）</span>
+            <span>📝 現場紀錄（例外狀況）</span>
             <span class="muted">無線電確認後記錄</span>
           </div>
           <div class="log-form">
@@ -198,17 +157,7 @@
       </div>
 
       <div class="panel-body truck-body-simple">
-        <!-- 1. 指揮要求橫幅（內建一鍵回報按鈕；無指令時自動縮成細條） -->
-        <div class="command-banner compact" id="truckCommandBanner">
-          <div class="command-banner-title">
-            <span id="truckCmdBadge">目前無待執行指令</span>
-            <span id="truckCmdVersion" class="muted"></span>
-          </div>
-          <div class="command-banner-main" id="truckCmdMain"></div>
-          <button class="btn-cmd-execute hidden" id="btnCmdQuickExecute"></button>
-        </div>
-
-        <!-- 2. 供水 & 補水：2 態大開關 -->
+        <!-- 1. 供水 & 補水：2 態大開關 -->
         <div class="simple-block">
           <div class="simple-row-2col">
             <div class="toggle-group">
@@ -229,7 +178,7 @@
           </div>
         </div>
 
-        <!-- 3. 水箱水量（視覺水位條 + 大按鈕） & 水線數量 -->
+        <!-- 2. 水箱水量（視覺水位條 + 大按鈕） & 水線數量 -->
         <div class="simple-block">
           <div class="simple-row-2col">
             <div class="tank-card">
@@ -268,7 +217,7 @@
           </div>
         </div>
 
-        <!-- 4. 水線串接設定（2 組簡單點選） -->
+        <!-- 3. 水線串接設定（2 組簡單點選） -->
         <div class="simple-block">
           <div class="relay-picker-group">
             <div class="simple-label">
@@ -330,6 +279,7 @@
     crossorigin=""
   ></script>
   <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
+  <script src="hydrants-ntpc.js"></script>
   <script src="config.js"></script>
   <script src="app.js"></script>
 </body>
