@@ -47,7 +47,9 @@
               <button class="btn-mini" data-district="sanxia">三峽</button>
               <button class="btn-mini" data-district="yingge">鶯歌</button>
               <button class="btn-mini" data-district="all">四區全覽</button>
-              <button class="btn-mini" id="btnReloadHydrants" title="從 OpenStreetMap 重新抓取消防栓">🔄 更新消防栓</button>
+              <button class="btn-mini" id="btnReloadHydrants" title="從 OpenStreetMap 重新抓取消防栓">🔄 更新 OSM</button>
+              <label class="btn-mini" for="hydrantCsvInput" title="匯入自來水公司或消防局消防栓 CSV（含 lat,lng 欄位）" style="cursor:pointer;">📥 匯入 CSV</label>
+              <input type="file" id="hydrantCsvInput" accept=".csv" class="hidden" />
               <button class="btn-mini" id="btnSetFireMode" title="點擊後再點地圖任何位置即可設定火點">🔥 移動火點</button>
             </div>
           </div>
@@ -68,7 +70,7 @@
         <div class="card">
           <div class="card-title">
             <span>🔗 水源與水線串接鏈（即時拓撲）</span>
-            <span class="muted">自動偵測上游停水／低水量風險</span>
+            <span class="muted">自動偵測低水量或斷線風險</span>
           </div>
           <div class="relay-chain-list" id="relayChainList"></div>
         </div>
@@ -76,7 +78,7 @@
         <!-- 消防車狀態總覽 -->
         <div class="card">
           <div class="card-title">
-            <span>🚒 消防車狀態與水量總覽</span>
+            <span>🚒 消防車位置、水量與串接總覽</span>
             <span class="muted">水量／水線為人工回報估計值</span>
           </div>
           <div class="table-wrap">
@@ -84,8 +86,6 @@
               <thead>
                 <tr>
                   <th>車輛</th>
-                  <th>勤務</th>
-                  <th>供水／補水</th>
                   <th>水線</th>
                   <th>水量（人工）</th>
                   <th>水源串接</th>
@@ -128,15 +128,11 @@
 
     <!-- ==================== 消防車（司機極簡）介面 ==================== -->
     <section class="panel-shell" id="truckPanel">
-      <!-- 頂部極簡狀態列：車號 + 勤務階段 + 定位 + 連線 -->
+      <!-- 頂部極簡狀態列：車號 + 定位 + 連線 -->
       <div class="truck-topbar">
         <div class="truck-id-group">
           <span class="truck-id-badge" id="truckIdTitle">A-01</span>
-          <button class="btn-duty-cycle" id="btnDutyNext" title="點擊推進下一勤務階段；右側可展開重選">
-            <span id="truckDutyLabel">現場作業中</span>
-            <span class="duty-arrow">▸ 下一步</span>
-          </button>
-          <button class="btn-duty-more" id="btnToggleDutyMenu" title="手動選擇所有勤務狀態">▾</button>
+          <span class="muted" id="truckGpsTime">尚未定位</span>
         </div>
 
         <div class="truck-status-right">
@@ -147,38 +143,8 @@
         </div>
       </div>
 
-      <!-- 收合式勤務手動選單（平時隱藏） -->
-      <div class="duty-popover hidden" id="dutyPopover">
-        <button class="btn-state-mini" data-duty="待命">待命</button>
-        <button class="btn-state-mini" data-duty="出勤中">出勤中</button>
-        <button class="btn-state-mini" data-duty="已到場">已到場</button>
-        <button class="btn-state-mini" data-duty="現場作業中">現場作業中</button>
-        <button class="btn-state-mini" data-duty="勤務結束">勤務結束</button>
-      </div>
-
       <div class="panel-body truck-body-simple">
-        <!-- 1. 供水 & 補水：2 態大開關 -->
-        <div class="simple-block">
-          <div class="simple-row-2col">
-            <div class="toggle-group">
-              <div class="simple-label">供水狀態</div>
-              <div class="big-toggle" id="supplyBtnGroup">
-                <button class="btn-big-state" data-supply="供水中">💧 供水中</button>
-                <button class="btn-big-state" data-supply="已停止供水">⏹ 停止供水</button>
-              </div>
-            </div>
-
-            <div class="toggle-group">
-              <div class="simple-label">補水狀態</div>
-              <div class="big-toggle" id="refillBtnGroup">
-                <button class="btn-big-state" data-refill="補水中">🔄 補水中</button>
-                <button class="btn-big-state" data-refill="已結束補水">⏹ 結束補水</button>
-              </div>
-            </div>
-          </div>
-        </div>
-
-        <!-- 2. 水箱水量（視覺水位條 + 大按鈕） & 水線數量 -->
+        <!-- 1. 水箱水量（視覺水位條 + 大按鈕） & 水線數量 -->
         <div class="simple-block">
           <div class="simple-row-2col">
             <div class="tank-card">
@@ -203,9 +169,8 @@
             <div class="tank-card">
               <div class="simple-label">
                 <span>出水線數量</span>
-                <span class="muted" id="truckGpsTime">尚未定位</span>
               </div>
-              <div class="big-stepper" style="margin-top: 18px;">
+              <div class="big-stepper" style="margin-top: 22px;">
                 <button class="btn-big-step" id="btnHoseMinus">-1</button>
                 <div class="big-step-val">
                   <strong id="stepHoseVal">2 條</strong>
@@ -217,7 +182,7 @@
           </div>
         </div>
 
-        <!-- 3. 水線串接設定（2 組簡單點選） -->
+        <!-- 2. 水線串接設定（2 組簡單點選） -->
         <div class="simple-block">
           <div class="relay-picker-group">
             <div class="simple-label">
@@ -232,7 +197,7 @@
             <div class="sub-chip-row hidden" id="sourceDetailRow"></div>
           </div>
 
-          <div class="relay-picker-group" style="margin-top: 10px;">
+          <div class="relay-picker-group" style="margin-top: 12px;">
             <div class="simple-label">
               <span>出水去向（我的水給誰）</span>
               <span class="muted" id="currentTargetLabel">火場攻擊</span>

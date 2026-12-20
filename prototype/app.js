@@ -1,5 +1,5 @@
 (() => {
-  const OUTBOX_STORAGE_KEY = "fireground_mvp_outbox_v2";
+  const OUTBOX_STORAGE_KEY = "fireground_mvp_outbox_v3";
   const HYDRANT_CACHE_KEY = "fireground_hydrants_cache_v2";
   const FIRE_ZONE_KEY = "fireground_fire_zone_v1";
   const BOOT_SESSION_ID = `boot-${Math.random().toString(36).slice(2, 10)}`;
@@ -18,7 +18,6 @@
     all: { name: "土樹三鶯四區", center: [24.965, 121.402], zoom: 13, bbox: [24.9, 121.32, 25.02, 121.48] }
   };
 
-  const DUTY_ORDER = ["待命", "出勤中", "已到場", "現場作業中", "勤務結束"];
   const now = () => Date.now();
   const isoNow = () => new Date().toISOString();
 
@@ -39,23 +38,6 @@
     } catch (_) {}
   }
 
-  const state = {
-    selectedCommanderVehicle: "A-01",
-    activeTruckVehicle: "A-01",
-    realtimeConnected: false,
-    activeDistrict: "tucheng",
-    fireZone: loadSavedFireZone(),
-    mapMode: "normal", // 'normal' | 'set_fire' | 'pick_truck_pos'
-    vehicles: {},
-    allHydrants: Array.isArray(window.NTPC_HYDRANTS) ? window.NTPC_HYDRANTS : [],
-    hydrants: [],
-    hydrantSourceNote: "準備中...",
-    logs: []
-  };
-
-  const localMeta = loadLocalMeta();
-  const debounceBuffers = {};
-
   function loadLocalMeta() {
     try {
       const raw = localStorage.getItem(OUTBOX_STORAGE_KEY);
@@ -63,6 +45,9 @@
     } catch (_) {}
     return { seq: 0, outboxes: {}, networkModes: {} };
   }
+
+  const localMeta = loadLocalMeta();
+  const debounceBuffers = {};
 
   function saveLocalMeta() {
     try {
@@ -75,6 +60,91 @@
     saveLocalMeta();
     return localMeta.seq;
   }
+
+  function createDefaultVehicles() {
+    return {
+      "A-01": {
+        id: "A-01",
+        name: "A-01 主力水箱車",
+        tankCapacity: 3000,
+        hoseCount: 2,
+        tankLiters: 900,
+        gpsLat: 24.9721,
+        gpsLng: 121.4428,
+        sourceType: "vehicle",
+        sourceId: "B-02",
+        sourceLabel: "B-02",
+        targetType: "fire",
+        targetId: "火點",
+        network: localMeta.networkModes["A-01"] || "online",
+        lastSyncAt: now(),
+        pendingReportSync: false,
+        outbox: localMeta.outboxes["A-01"] || []
+      },
+      "B-02": {
+        id: "B-02",
+        name: "B-02 水庫車",
+        tankCapacity: 6000,
+        hoseCount: 1,
+        tankLiters: 3500,
+        gpsLat: 24.9736,
+        gpsLng: 121.4446,
+        sourceType: "none",
+        sourceId: null,
+        sourceLabel: "無／自車水箱",
+        targetType: "vehicle",
+        targetId: "A-01",
+        network: localMeta.networkModes["B-02"] || "online",
+        lastSyncAt: now(),
+        pendingReportSync: false,
+        outbox: localMeta.outboxes["B-02"] || []
+      },
+      "C-03": {
+        id: "C-03",
+        name: "C-03 支援車",
+        tankCapacity: 2500,
+        hoseCount: 1,
+        tankLiters: 1200,
+        gpsLat: 24.9712,
+        gpsLng: 121.4449,
+        sourceType: "none",
+        sourceId: null,
+        sourceLabel: "無／自車水箱",
+        targetType: "fire",
+        targetId: "火點",
+        network: localMeta.networkModes["C-03"] || "online",
+        lastSyncAt: now(),
+        pendingReportSync: false,
+        outbox: localMeta.outboxes["C-03"] || []
+      }
+    };
+  }
+
+  function loadInitialHydrants() {
+    const base = Array.isArray(window.NTPC_HYDRANTS) ? window.NTPC_HYDRANTS : [];
+    try {
+      const raw = localStorage.getItem(HYDRANT_CACHE_KEY);
+      if (raw) {
+        const cached = JSON.parse(raw);
+        if (Array.isArray(cached) && cached.length > base.length) return cached;
+      }
+    } catch (_) {}
+    return base;
+  }
+
+  const state = {
+    selectedCommanderVehicle: "A-01",
+    activeTruckVehicle: "A-01",
+    realtimeConnected: false,
+    activeDistrict: "tucheng",
+    fireZone: loadSavedFireZone(),
+    mapMode: "normal", // 'normal' | 'set_fire' | 'pick_truck_pos'
+    vehicles: createDefaultVehicles(),
+    allHydrants: loadInitialHydrants(),
+    hydrants: [],
+    hydrantSourceNote: "準備中...",
+    logs: []
+  };
 
   // ==================== Helpers ====================
   function formatClock(ts) {
@@ -172,7 +242,6 @@
         if (v) {
           v.gpsLat = Number(lat.toFixed(7));
           v.gpsLng = Number(lng.toFixed(7));
-          v.gpsUpdatedAt = now();
           onVehicleStateChanged(v, "gps_update", "車輛位置", `${v.gpsLat}, ${v.gpsLng}`);
         }
       }
@@ -224,7 +293,6 @@
 
     const hydrantMap = new Map(state.allHydrants.map((h) => [h.id, h]));
 
-    // 1. Water Relay Lines
     Object.values(state.vehicles).forEach((v) => {
       if (v.gpsLat == null || v.gpsLng == null) return;
 
@@ -242,44 +310,31 @@
       } else if (v.sourceType === "vehicle" && v.sourceId && state.vehicles[v.sourceId]) {
         const src = state.vehicles[v.sourceId];
         if (src.gpsLat != null && src.gpsLng != null) {
-          const isFlowing = src.supplyState === "供水中";
           L.polyline(
             [
               [src.gpsLat, src.gpsLng],
               [v.gpsLat, v.gpsLng]
             ],
-            {
-              color: isFlowing ? "#38bdf8" : "#64748b",
-              weight: isFlowing ? 4 : 2.5,
-              dashArray: isFlowing ? null : "5 5",
-              opacity: 0.92
-            }
+            { color: "#38bdf8", weight: 4, opacity: 0.92 }
           )
-            .bindTooltip(`${src.id} ➔ ${v.id} (${isFlowing ? "中繼供水中" : "中繼已停水"})`)
+            .bindTooltip(`${src.id} ➔ ${v.id} (中繼供水)`)
             .addTo(linkLayer);
         }
       }
 
-      if (v.targetType === "fire" && (v.supplyState === "供水中" || v.hoseCount > 0)) {
-        const active = v.supplyState === "供水中";
+      if (v.targetType === "fire" && v.hoseCount > 0) {
         L.polyline(
           [
             [v.gpsLat, v.gpsLng],
             [state.fireZone.lat, state.fireZone.lng]
           ],
-          {
-            color: active ? "#f97316" : "#64748b",
-            weight: active ? 4 : 2,
-            dashArray: active ? null : "4 6",
-            opacity: 0.88
-          }
+          { color: "#f97316", weight: 4, opacity: 0.88 }
         )
           .bindTooltip(`${v.id} ➔ 火點 (${v.hoseCount} 條水線)`)
           .addTo(linkLayer);
       }
     });
 
-    // 2. Truck Markers
     Object.values(state.vehicles).forEach((v) => {
       if (v.gpsLat == null || v.gpsLng == null) return;
       const pct = v.tankCapacity > 0 ? Math.round((v.tankLiters / v.tankCapacity) * 100) : 0;
@@ -291,7 +346,7 @@
         className: "leaflet-truck-marker",
         html: `
           <div class="truck-pin-card ${tankCls} ${selCls} ${offCls}">
-            <strong>🚒 ${v.id} ${v.supplyState === "供水中" ? "💧" : ""}</strong>
+            <strong>🚒 ${v.id}</strong>
             <span>${v.tankLiters}L (${pct}%) · ${v.hoseCount}線</span>
           </div>
         `,
@@ -307,11 +362,11 @@
     });
   }
 
-  // ==================== Real Hydrants (Bundled NTPC + OSM + Supabase) ====================
+  // ==================== Real Hydrants (Bundled NTPC + OSM + CSV + Supabase) ====================
   function filterHydrantsForDistrict(districtKey) {
     const d = DISTRICTS[districtKey] || DISTRICTS.tucheng;
     state.hydrants = state.allHydrants.filter((h) => inBbox(h.lat, h.lng, d.bbox));
-    state.hydrantSourceNote = `${d.name} 真實消防栓 ${state.hydrants.length} 支`;
+    state.hydrantSourceNote = `${d.name} ${state.hydrants.length} 支 (OSM公開圖資)`;
     updateHydrantBadge();
     renderHydrantLayer();
     renderTruckPanel();
@@ -327,20 +382,22 @@
 
     const dbHydrants = [];
     if (sb) {
-      const { data } = await sb.from("hydrants").select("*").limit(500);
-      if (data) {
-        data.forEach((row) => {
-          dbHydrants.push({
-            id: row.id,
-            lat: Number(row.lat),
-            lng: Number(row.lng),
-            hydrantType: row.hydrant_type || "地上式",
-            diameterMm: row.diameter_mm || null,
-            label: row.address_note || `${row.district}消防栓`,
-            source: "資料庫"
+      try {
+        const { data } = await sb.from("hydrants").select("*").limit(2000);
+        if (data) {
+          data.forEach((row) => {
+            dbHydrants.push({
+              id: row.id,
+              lat: Number(row.lat),
+              lng: Number(row.lng),
+              hydrantType: row.hydrant_type || "地上式",
+              diameterMm: row.diameter_mm || null,
+              label: row.address_note || `${row.district}消防栓`,
+              source: row.source || "資料庫"
+            });
           });
-        });
-      }
+        }
+      } catch (_) {}
     }
 
     const [south, west, north, east] = d.bbox;
@@ -395,6 +452,59 @@
     filterHydrantsForDistrict(districtKey);
   }
 
+  function handleCsvImport(file) {
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = async (e) => {
+      const text = e.target.result || "";
+      const lines = text.split(/\r?\n/).filter((l) => l.trim());
+      if (lines.length < 2) return alert("CSV 內容格式不正確");
+
+      const headers = lines[0].split(",").map((h) => h.trim().toLowerCase());
+      const latIdx = headers.findIndex((h) => ["lat", "latitude", "緯度", "wgs84緯度"].includes(h));
+      const lngIdx = headers.findIndex((h) => ["lng", "lon", "longitude", "經度", "wgs84經度"].includes(h));
+      const nameIdx = headers.findIndex((h) => ["id", "name", "編號", "address", "地址", "位置"].includes(h));
+      const typeIdx = headers.findIndex((h) => ["type", "型式", "樣式"].includes(h));
+
+      if (latIdx === -1 || lngIdx === -1) {
+        return alert("找不到經緯度欄位（需包含 lat / lng 或 經度 / 緯度 欄位）");
+      }
+
+      const imported = [];
+      for (let i = 1; i < lines.length; i++) {
+        const cols = lines[i].split(",").map((c) => c.trim());
+        const lat = parseFloat(cols[latIdx]);
+        const lng = parseFloat(cols[lngIdx]);
+        if (Number.isNaN(lat) || Number.isNaN(lng)) continue;
+        const label = nameIdx >= 0 && cols[nameIdx] ? cols[nameIdx] : `匯入 #${i}`;
+        const hType = typeIdx >= 0 && cols[typeIdx] ? cols[typeIdx] : "消防栓";
+        imported.push({
+          id: `CSV-${i}-${lat.toFixed(5)}`,
+          lat,
+          lng,
+          hydrantType: hType,
+          diameterMm: null,
+          label: `${label} (${hType})`,
+          source: "匯入圖資"
+        });
+      }
+
+      if (imported.length === 0) return alert("未解析到任何有效經緯度資料");
+
+      const merged = new Map();
+      state.allHydrants.forEach((h) => merged.set(h.id, h));
+      imported.forEach((h) => merged.set(h.id, h));
+      state.allHydrants = Array.from(merged.values());
+      try {
+        localStorage.setItem(HYDRANT_CACHE_KEY, JSON.stringify(state.allHydrants));
+      } catch (_) {}
+
+      filterHydrantsForDistrict(state.activeDistrict);
+      alert(`成功匯入 ${imported.length} 支消防栓！`);
+    };
+    reader.readAsText(file, "UTF-8");
+  }
+
   function updateHydrantBadge() {
     const badge = document.getElementById("hydrantCountBadge");
     if (!badge) return;
@@ -405,125 +515,116 @@
   // ==================== Supabase Initial Load & Realtime ====================
   async function loadFromSupabase() {
     if (!sb) return;
+    try {
+      const [vehRes, stateRes, logRes] = await Promise.all([
+        sb.from("vehicles").select("*").order("id"),
+        sb.from("vehicle_current_state").select("*"),
+        sb.from("command_logs").select("*").order("created_at", { ascending: false }).limit(30)
+      ]);
 
-    const [vehRes, stateRes, logRes] = await Promise.all([
-      sb.from("vehicles").select("*").order("id"),
-      sb.from("vehicle_current_state").select("*"),
-      sb.from("command_logs").select("*").order("created_at", { ascending: false }).limit(30)
-    ]);
+      if (vehRes.error) {
+        updateSyncBadge("資料庫連線失敗（使用本機模式）", "pill-amber");
+        return;
+      }
 
-    if (vehRes.error) {
-      console.error("讀取 vehicles 失敗:", vehRes.error);
-      updateSyncBadge("資料庫連線失敗", "pill-red");
-      return;
+      const stateMap = {};
+      (stateRes.data || []).forEach((s) => {
+        stateMap[s.vehicle_id] = s;
+      });
+
+      (vehRes.data || []).forEach((v) => {
+        const s = stateMap[v.id] || {};
+        const cur = state.vehicles[v.id] || {};
+        const outbox = localMeta.outboxes[v.id] || cur.outbox || [];
+        const localNet = localMeta.networkModes[v.id] || s.network_mode || "online";
+
+        state.vehicles[v.id] = {
+          id: v.id,
+          name: v.name,
+          tankCapacity: v.tank_capacity || cur.tankCapacity || 3000,
+          hoseCount: s.hose_count ?? cur.hoseCount ?? 0,
+          tankLiters: s.tank_liters ?? cur.tankLiters ?? 0,
+          gpsLat: s.gps_lat != null ? Number(s.gps_lat) : cur.gpsLat,
+          gpsLng: s.gps_lng != null ? Number(s.gps_lng) : cur.gpsLng,
+          sourceType: s.source_type || cur.sourceType || "none",
+          sourceId: s.source_id || cur.sourceId || null,
+          sourceLabel: s.source_label || cur.sourceLabel || "無／自車水箱",
+          targetType: s.target_type || cur.targetType || "fire",
+          targetId: s.target_id || cur.targetId || "火點",
+          network: localNet,
+          lastSyncAt: s.last_sync_at ? new Date(s.last_sync_at).getTime() : now(),
+          pendingReportSync: outbox.length > 0,
+          outbox
+        };
+      });
+
+      state.logs = (logRes.data || []).map((l) => ({
+        id: l.id,
+        time: formatClock(l.created_at),
+        category: l.category,
+        vehicleId: l.vehicle_id || "全場",
+        note: l.note
+      }));
+
+      renderAll();
+    } catch (err) {
+      console.error("Supabase load error:", err);
+      updateSyncBadge("離線／本機模式", "pill-amber");
     }
-
-    const stateMap = {};
-    (stateRes.data || []).forEach((s) => {
-      stateMap[s.vehicle_id] = s;
-    });
-
-    const fallbackCoords = {
-      "A-01": [24.9721, 121.4428],
-      "B-02": [24.9736, 121.4446],
-      "C-03": [24.9712, 121.4449]
-    };
-
-    (vehRes.data || []).forEach((v) => {
-      const s = stateMap[v.id] || {};
-      const outbox = localMeta.outboxes[v.id] || [];
-      const localNet = localMeta.networkModes[v.id] || s.network_mode || "online";
-      const fb = fallbackCoords[v.id] || [24.9725, 121.4435];
-
-      state.vehicles[v.id] = {
-        id: v.id,
-        name: v.name,
-        tankCapacity: v.tank_capacity || 3000,
-        dutyState: s.duty_state || "待命",
-        supplyState: s.supply_state || "未供水",
-        refillState: s.refill_state || "未補水",
-        hoseCount: s.hose_count ?? 0,
-        tankLiters: s.tank_liters ?? 0,
-        gpsLat: s.gps_lat != null ? Number(s.gps_lat) : fb[0],
-        gpsLng: s.gps_lng != null ? Number(s.gps_lng) : fb[1],
-        gpsUpdatedAt: s.last_sync_at ? new Date(s.last_sync_at).getTime() : null,
-        sourceType: s.source_type || "none",
-        sourceId: s.source_id || null,
-        sourceLabel: s.source_label || "無／自車水箱",
-        targetType: s.target_type || "fire",
-        targetId: s.target_id || "火點",
-        network: localNet,
-        lastSyncAt: s.last_sync_at ? new Date(s.last_sync_at).getTime() : now(),
-        pendingReportSync: outbox.length > 0,
-        outbox
-      };
-    });
-
-    state.logs = (logRes.data || []).map((l) => ({
-      id: l.id,
-      time: formatClock(l.created_at),
-      category: l.category,
-      vehicleId: l.vehicle_id || "全場",
-      note: l.note
-    }));
-
-    renderAll();
   }
 
   function setupRealtime() {
     if (!sb) return;
+    try {
+      sb.channel("fireground-realtime")
+        .on(
+          "postgres_changes",
+          { event: "*", schema: "public", table: "vehicle_current_state" },
+          (payload) => {
+            const s = payload.new;
+            if (!s || !state.vehicles[s.vehicle_id]) return;
+            const v = state.vehicles[s.vehicle_id];
+            if (v.network === "offline" && v.outbox.length > 0) return;
 
-    sb.channel("fireground-realtime")
-      .on(
-        "postgres_changes",
-        { event: "*", schema: "public", table: "vehicle_current_state" },
-        (payload) => {
-          const s = payload.new;
-          if (!s || !state.vehicles[s.vehicle_id]) return;
-          const v = state.vehicles[s.vehicle_id];
-          if (v.network === "offline" && v.outbox.length > 0) return;
-
-          v.dutyState = s.duty_state;
-          v.supplyState = s.supply_state;
-          v.refillState = s.refill_state;
-          v.hoseCount = s.hose_count;
-          v.tankLiters = s.tank_liters;
-          if (s.gps_lat != null) v.gpsLat = Number(s.gps_lat);
-          if (s.gps_lng != null) v.gpsLng = Number(s.gps_lng);
-          v.sourceType = s.source_type || "none";
-          v.sourceId = s.source_id || null;
-          v.sourceLabel = s.source_label || "無／自車水箱";
-          v.targetType = s.target_type || "fire";
-          v.targetId = s.target_id || "火點";
-          v.lastSyncAt = s.last_sync_at ? new Date(s.last_sync_at).getTime() : now();
-          renderAll();
-        }
-      )
-      .on(
-        "postgres_changes",
-        { event: "INSERT", schema: "public", table: "command_logs" },
-        (payload) => {
-          const l = payload.new;
-          if (!l || state.logs.some((x) => x.id === l.id)) return;
-          state.logs.unshift({
-            id: l.id,
-            time: formatClock(l.created_at),
-            category: l.category,
-            vehicleId: l.vehicle_id || "全場",
-            note: l.note
-          });
-          renderCommanderPanel(false);
-        }
-      )
-      .subscribe((status) => {
-        if (status === "SUBSCRIBED") {
-          state.realtimeConnected = true;
-          updateSyncBadge("Supabase Realtime 已連線", "pill-green");
-        } else if (status === "CLOSED" || status === "CHANNEL_ERROR") {
-          state.realtimeConnected = false;
-          updateSyncBadge("Realtime 重連中...", "pill-amber");
-        }
-      });
+            v.hoseCount = s.hose_count;
+            v.tankLiters = s.tank_liters;
+            if (s.gps_lat != null) v.gpsLat = Number(s.gps_lat);
+            if (s.gps_lng != null) v.gpsLng = Number(s.gps_lng);
+            v.sourceType = s.source_type || "none";
+            v.sourceId = s.source_id || null;
+            v.sourceLabel = s.source_label || "無／自車水箱";
+            v.targetType = s.target_type || "fire";
+            v.targetId = s.target_id || "火點";
+            v.lastSyncAt = s.last_sync_at ? new Date(s.last_sync_at).getTime() : now();
+            renderAll();
+          }
+        )
+        .on(
+          "postgres_changes",
+          { event: "INSERT", schema: "public", table: "command_logs" },
+          (payload) => {
+            const l = payload.new;
+            if (!l || state.logs.some((x) => x.id === l.id)) return;
+            state.logs.unshift({
+              id: l.id,
+              time: formatClock(l.created_at),
+              category: l.category,
+              vehicleId: l.vehicle_id || "全場",
+              note: l.note
+            });
+            renderCommanderPanel(false);
+          }
+        )
+        .subscribe((status) => {
+          if (status === "SUBSCRIBED") {
+            state.realtimeConnected = true;
+            updateSyncBadge("Supabase Realtime 已連線", "pill-green");
+          } else if (status === "CLOSED" || status === "CHANNEL_ERROR") {
+            state.realtimeConnected = false;
+            updateSyncBadge("Realtime 重連中...", "pill-amber");
+          }
+        });
+    } catch (_) {}
   }
 
   function updateSyncBadge(text, pillClass) {
@@ -551,9 +652,6 @@
       payload: {
         field: fieldLabel,
         value: newValue,
-        duty_state: v.dutyState,
-        supply_state: v.supplyState,
-        refill_state: v.refillState,
         hose_count: v.hoseCount,
         tank_liters: v.tankLiters,
         gps_lat: v.gpsLat,
@@ -575,7 +673,6 @@
       return;
     }
 
-    // Optimistic UI: update immediately before network round-trips!
     v.lastSyncAt = t;
     renderAll();
     syncVehiclePacketToCentral(v, evtPacket);
@@ -584,40 +681,39 @@
   async function syncVehiclePacketToCentral(v, evtPacket) {
     if (!sb) return;
     const tIso = isoNow();
-
-    await Promise.all([
-      sb.from("event_logs").upsert(evtPacket, { onConflict: "event_id", ignoreDuplicates: true }),
-      sb.from("vehicle_current_state").upsert({
-        vehicle_id: v.id,
-        duty_state: v.dutyState,
-        supply_state: v.supplyState,
-        refill_state: v.refillState,
-        hose_count: v.hoseCount,
-        tank_liters: v.tankLiters,
-        gps_lat: v.gpsLat,
-        gps_lng: v.gpsLng,
-        source_type: v.sourceType,
-        source_id: v.sourceId,
-        source_label: v.sourceLabel,
-        target_type: v.targetType,
-        target_id: v.targetId,
-        network_mode: v.network,
-        last_event_id: evtPacket.event_id,
-        last_boot_session_id: BOOT_SESSION_ID,
-        last_sequence_number: evtPacket.sequence_number,
-        last_sync_at: tIso,
-        updated_at: tIso
-      }),
-      sb.from("sync_logs").insert({
-        event_id: evtPacket.event_id,
-        source_vehicle_id: v.id,
-        relay_vehicle_id: v.network === "relay" ? "B-02" : null,
-        ack_stage: "central_received"
-      })
-    ]);
-
-    v.lastSyncAt = now();
-    v.pendingReportSync = false;
+    try {
+      await Promise.all([
+        sb.from("event_logs").upsert(evtPacket, { onConflict: "event_id", ignoreDuplicates: true }),
+        sb.from("vehicle_current_state").upsert({
+          vehicle_id: v.id,
+          hose_count: v.hoseCount,
+          tank_liters: v.tankLiters,
+          gps_lat: v.gpsLat,
+          gps_lng: v.gpsLng,
+          source_type: v.sourceType,
+          source_id: v.sourceId,
+          source_label: v.sourceLabel,
+          target_type: v.targetType,
+          target_id: v.targetId,
+          network_mode: v.network,
+          last_event_id: evtPacket.event_id,
+          last_boot_session_id: BOOT_SESSION_ID,
+          last_sequence_number: evtPacket.sequence_number,
+          last_sync_at: tIso,
+          updated_at: tIso
+        }),
+        sb.from("sync_logs").insert({
+          event_id: evtPacket.event_id,
+          source_vehicle_id: v.id,
+          relay_vehicle_id: v.network === "relay" ? "B-02" : null,
+          ack_stage: "central_received"
+        })
+      ]);
+      v.lastSyncAt = now();
+      v.pendingReportSync = false;
+    } catch (e) {
+      console.error("Sync error:", e);
+    }
   }
 
   async function setVehicleNetwork(vehicleId, netMode) {
@@ -714,7 +810,6 @@
       (pos) => {
         v.gpsLat = Number(pos.coords.latitude.toFixed(7));
         v.gpsLng = Number(pos.coords.longitude.toFixed(7));
-        v.gpsUpdatedAt = now();
         btn.textContent = "📍 定位完成";
         setTimeout(() => {
           btn.textContent = "📍 定位車位";
@@ -755,12 +850,8 @@
       while (cur && !guard.has(cur.id)) {
         guard.add(cur.id);
         const pct = cur.tankCapacity > 0 ? Math.round((cur.tankLiters / cur.tankCapacity) * 100) : 0;
-        if (pct < 20 || cur.network === "offline" || (cur !== v && cur.supplyState !== "供水中")) {
-          hasWarn = true;
-        }
-        chain.unshift({
-          label: `🚒 ${cur.id} (${cur.tankLiters}L·${pct}%)`
-        });
+        if (pct < 20 || cur.network === "offline") hasWarn = true;
+        chain.unshift({ label: `🚒 ${cur.id} (${cur.tankLiters}L·${pct}%)` });
         if (cur.sourceType === "hydrant" && cur.sourceLabel) {
           chain.unshift({ label: `💧 ${cur.sourceLabel}` });
           break;
@@ -771,7 +862,7 @@
         }
       }
 
-      chain.push({ label: `🔥 ${v.hoseCount} 條水線 (${v.supplyState})` });
+      chain.push({ label: `🔥 ${v.hoseCount} 條水線` });
       chains.push({ chain, hasWarn });
     });
 
@@ -782,7 +873,7 @@
         ${chain
           .map((n) => `<span class="relay-node">${n.label}</span>`)
           .join(`<span class="relay-arrow">➔</span>`)}
-        ${hasWarn ? `<span class="pill pill-amber">⚠️ 留意上游供水／低水量</span>` : ""}
+        ${hasWarn ? `<span class="pill pill-amber">⚠️ 留意低水量／斷線</span>` : ""}
       </div>`
       )
       .join("");
@@ -790,9 +881,7 @@
 
   function renderCommanderPanel(updateMap = true) {
     const t = now();
-    if (updateMap) {
-      renderDynamicMapLayers();
-    }
+    if (updateMap) renderDynamicMapLayers();
     renderRelayChains();
 
     const tbody = document.getElementById("vehicleTableBody");
@@ -807,7 +896,6 @@
 
       const pct = v.tankCapacity > 0 ? Math.round((v.tankLiters / v.tankCapacity) * 100) : 0;
       const barColor = pct < 20 ? "#ef4444" : pct < 50 ? "#f59e0b" : "#22c55e";
-
       const srcText = v.sourceType === "none" ? "自車" : v.sourceLabel || v.sourceId || "—";
       const tgtText = v.targetType === "fire" ? `火點(${v.hoseCount}線)` : v.targetId || "—";
 
@@ -823,8 +911,6 @@
 
       tr.innerHTML = `
         <td><strong>${v.id}</strong></td>
-        <td>${v.dutyState}</td>
-        <td>${v.supplyState} / ${v.refillState}</td>
         <td>${v.hoseCount} 條</td>
         <td>
           <div class="mini-bar-wrap">
@@ -856,17 +942,8 @@
     if (!v) return;
 
     document.getElementById("truckIdTitle").textContent = v.id;
-    document.getElementById("truckDutyLabel").textContent = v.dutyState;
-
-    const nextIdx = (DUTY_ORDER.indexOf(v.dutyState) + 1) % DUTY_ORDER.length;
-    const arrowEl = document.querySelector("#btnDutyNext .duty-arrow");
-    if (arrowEl) {
-      arrowEl.textContent = v.dutyState === "勤務結束" ? "↺ 重置" : `▸ ${DUTY_ORDER[nextIdx]}`;
-    }
-
-    document.querySelectorAll("#dutyPopover .btn-state-mini").forEach((b) => {
-      b.classList.toggle("active", b.dataset.duty === v.dutyState);
-    });
+    document.getElementById("truckGpsTime").textContent =
+      v.gpsLat != null ? `📍 ${v.gpsLat.toFixed(4)}, ${v.gpsLng.toFixed(4)}` : "尚未定位";
 
     const headerBadge = document.getElementById("truckHeaderBadge");
     if (v.network === "online") {
@@ -880,32 +957,6 @@
       headerBadge.textContent = "● 離線中";
     }
 
-    // 2-state big toggles
-    document.querySelectorAll("#supplyBtnGroup .btn-big-state").forEach((b) => {
-      b.className = "btn-big-state";
-      if (b.dataset.supply === "供水中" && v.supplyState === "供水中") {
-        b.classList.add("active-supply");
-      } else if (
-        b.dataset.supply === "已停止供水" &&
-        (v.supplyState === "已停止供水" || v.supplyState === "未供水")
-      ) {
-        b.classList.add("active-stop");
-      }
-    });
-
-    document.querySelectorAll("#refillBtnGroup .btn-big-state").forEach((b) => {
-      b.className = "btn-big-state";
-      if (b.dataset.refill === "補水中" && v.refillState === "補水中") {
-        b.classList.add("active-refill");
-      } else if (
-        b.dataset.refill === "已結束補水" &&
-        (v.refillState === "已結束補水" || v.refillState === "未補水")
-      ) {
-        b.classList.add("active-stop");
-      }
-    });
-
-    // Tank bar + values
     const pct = v.tankCapacity > 0 ? Math.round((v.tankLiters / v.tankCapacity) * 100) : 0;
     const barEl = document.getElementById("truckTankBar");
     barEl.style.width = `${pct}%`;
@@ -914,12 +965,9 @@
     document.getElementById("stepTankVal").textContent = `${v.tankLiters} L`;
     document.getElementById("tankCapText").textContent = `/ ${v.tankCapacity} L`;
     document.getElementById("stepHoseVal").textContent = `${v.hoseCount} 條`;
-    document.getElementById("truckGpsTime").textContent =
-      v.gpsLat != null ? `📍 ${v.gpsLat.toFixed(4)}, ${v.gpsLng.toFixed(4)}` : "尚未定位";
 
     updateTickTextOnly();
 
-    // Water Relay Pickers
     document.getElementById("currentSourceLabel").textContent = v.sourceLabel || "無／自車水箱";
     document.querySelectorAll("#sourceTypeRow .btn-chip").forEach((b) => {
       b.classList.toggle("active", b.dataset.srcType === v.sourceType);
@@ -1016,7 +1064,6 @@
     });
   }
 
-  // Lightweight 1-second timer: ONLY updates seconds & debounce hints (zero map/DOM rebuild!)
   function updateTickTextOnly() {
     const t = now();
     document.querySelectorAll(".age-sec").forEach((el) => {
@@ -1092,6 +1139,12 @@
     refreshHydrantsFromNetwork(state.activeDistrict);
   };
 
+  document.getElementById("hydrantCsvInput").onchange = (e) => {
+    const file = e.target.files?.[0];
+    if (file) handleCsvImport(file);
+    e.target.value = "";
+  };
+
   document.getElementById("btnSetFireMode").onclick = () => {
     setMapMode(state.mapMode === "set_fire" ? "normal" : "set_fire");
   };
@@ -1101,7 +1154,6 @@
   };
 
   document.getElementById("btnResetDemo").onclick = async () => {
-    if (!sb) return;
     Object.values(debounceBuffers).forEach((b) => {
       if (b.hose?.timer) clearTimeout(b.hose.timer);
       if (b.tank?.timer) clearTimeout(b.tank.timer);
@@ -1109,64 +1161,27 @@
     localMeta.outboxes = {};
     localMeta.networkModes = {};
     saveLocalMeta();
-
-    const defaults = [
-      {
-        vehicle_id: "A-01",
-        duty_state: "現場作業中",
-        supply_state: "供水中",
-        refill_state: "未補水",
-        hose_count: 2,
-        tank_liters: 900,
-        gps_lat: 24.9721,
-        gps_lng: 121.4428,
-        source_type: "vehicle",
-        source_id: "B-02",
-        source_label: "B-02",
-        target_type: "fire",
-        target_id: "火點",
-        network_mode: "online",
-        last_sync_at: isoNow()
-      },
-      {
-        vehicle_id: "B-02",
-        duty_state: "已到場",
-        supply_state: "供水中",
-        refill_state: "未補水",
-        hose_count: 1,
-        tank_liters: 3500,
-        gps_lat: 24.9736,
-        gps_lng: 121.4446,
-        source_type: "none",
-        source_id: null,
-        source_label: "無／自車水箱",
-        target_type: "vehicle",
-        target_id: "A-01",
-        network_mode: "online",
-        last_sync_at: isoNow()
-      },
-      {
-        vehicle_id: "C-03",
-        duty_state: "現場作業中",
-        supply_state: "已停止供水",
-        refill_state: "未補水",
-        hose_count: 1,
-        tank_liters: 1200,
-        gps_lat: 24.9712,
-        gps_lng: 121.4449,
-        source_type: "none",
-        source_id: null,
-        source_label: "無／自車水箱",
-        target_type: "fire",
-        target_id: "火點",
-        network_mode: "online",
-        last_sync_at: isoNow()
-      }
-    ];
-
-    await sb.from("vehicle_current_state").upsert(defaults);
-    await loadFromSupabase();
+    state.vehicles = createDefaultVehicles();
+    renderAll();
     renderHydrantLayer();
+
+    if (sb) {
+      const defaults = Object.values(state.vehicles).map((v) => ({
+        vehicle_id: v.id,
+        hose_count: v.hoseCount,
+        tank_liters: v.tankLiters,
+        gps_lat: v.gpsLat,
+        gps_lng: v.gpsLng,
+        source_type: v.sourceType,
+        source_id: v.sourceId,
+        source_label: v.sourceLabel,
+        target_type: v.targetType,
+        target_id: v.targetId,
+        network_mode: "online",
+        last_sync_at: isoNow()
+      }));
+      await sb.from("vehicle_current_state").upsert(defaults);
+    }
   };
 
   document.getElementById("btnAddLog").onclick = async () => {
@@ -1181,47 +1196,6 @@
 
   // Driver events
   document.getElementById("btnUpdateGps").onclick = updateDriverGps;
-
-  document.getElementById("btnDutyNext").onclick = () => {
-    const v = state.vehicles[state.activeTruckVehicle];
-    if (!v) return;
-    const idx = DUTY_ORDER.indexOf(v.dutyState);
-    v.dutyState = DUTY_ORDER[(idx + 1) % DUTY_ORDER.length];
-    onVehicleStateChanged(v, "state_change", "勤務狀態", v.dutyState);
-  };
-
-  document.getElementById("btnToggleDutyMenu").onclick = () => {
-    document.getElementById("dutyPopover").classList.toggle("hidden");
-  };
-
-  document.querySelectorAll("#dutyPopover .btn-state-mini").forEach((btn) => {
-    btn.onclick = () => {
-      const v = state.vehicles[state.activeTruckVehicle];
-      if (!v) return;
-      v.dutyState = btn.dataset.duty;
-      document.getElementById("dutyPopover").classList.add("hidden");
-      onVehicleStateChanged(v, "state_change", "勤務狀態", v.dutyState);
-    };
-  });
-
-  document.querySelectorAll("#supplyBtnGroup .btn-big-state").forEach((btn) => {
-    btn.onclick = () => {
-      const v = state.vehicles[state.activeTruckVehicle];
-      if (!v) return;
-      v.supplyState = btn.dataset.supply;
-      onVehicleStateChanged(v, "state_change", "供水狀態", v.supplyState);
-    };
-  });
-
-  document.querySelectorAll("#refillBtnGroup .btn-big-state").forEach((btn) => {
-    btn.onclick = () => {
-      const v = state.vehicles[state.activeTruckVehicle];
-      if (!v) return;
-      v.refillState = btn.dataset.refill;
-      onVehicleStateChanged(v, "state_change", "補水狀態", v.refillState);
-    };
-  });
-
   document.getElementById("btnHoseMinus").onclick = () => adjustStepper(state.activeTruckVehicle, "hose", -1);
   document.getElementById("btnHosePlus").onclick = () => adjustStepper(state.activeTruckVehicle, "hose", 1);
   document.getElementById("btnTankMinus").onclick = () => adjustStepper(state.activeTruckVehicle, "tank", -50);
@@ -1267,10 +1241,12 @@
 
   setInterval(updateTickTextOnly, 1000);
 
-  // Boot
+  // Boot synchronously first so driver UI works 100% immediately
+  initMap();
+  filterHydrantsForDistrict(state.activeDistrict);
+  renderAll();
+
   (async () => {
-    initMap();
-    filterHydrantsForDistrict(state.activeDistrict);
     await loadFromSupabase();
     setupRealtime();
   })();
