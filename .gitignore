@@ -1,0 +1,16 @@
+# OS / Editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+
+# Environment & local secrets
+.env
+.env.local
+*.local
+密碼.txt
+
+# Node / Python
+node_modules/
+__pycache__/
+*.pyc
